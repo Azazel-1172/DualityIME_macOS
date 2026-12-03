@@ -1,4 +1,4 @@
-# e2e-args: -Config cpp\tools\autocorrect_no_lm_config.json
+# e2e-args: -Config cpp/tools/autocorrect_no_lm_config.json
 # 注音自動校正 on, 長句選字加強 off (the dictionary alone: with the model 因該項事件 is not swapped at all, #60)
 # a pick after a swap judges it again with the character picked: 應該向事件導致此次的結果, 項 picked (7th), 因 back
 # (#60, the user 2026-11-22: it kept 應)

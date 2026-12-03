@@ -1,6 +1,6 @@
 # End-to-end checks of a pick keeping what is shown before it (one engine for all lines, so what
 # is picked carries over):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\pick_keeps_cases.txt
+#   make e2e E2E=cpp/tools/pick_keeps_cases.txt
 # another character picked for the last syllable: the words before stay (they came out 兩一不慧,
 # 築自編及, 要在改迴, 班遺失拜)
 xu;3u61j6cjo4{DOWN}{DOWN}{ENTER}{ENTER} => 兩儀不慧

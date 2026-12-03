@@ -5,8 +5,8 @@
 # after 戴錶 3 times; 雞蛋白, first by what 雞蛋 inside it was picked, picked once after 肌蛋白 3 times; 關注, first after
 # 我們的, picked once after 關住 3 times - memory: 關住 3, 關注 1); a character picked
 # often does not make up a word the dictionary lacks (專業, not 專頁) but stays where it stands alone (第三頁)
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\memory_vs_word_cases.txt -User cpp\tools\memory_vs_word_user.json
-# e2e-args: -User cpp\tools\memory_vs_word_user.json
+#   make e2e E2E=cpp/tools/memory_vs_word_cases.txt
+# e2e-args: -User cpp/tools/memory_vs_word_user.json
 1j42jo4{ENTER} => 不對
 su3u62u/41u3ji35j0 u,4{ENTER} => 你一定比我專業
 2u4n0 u,4{ENTER} => 第三頁

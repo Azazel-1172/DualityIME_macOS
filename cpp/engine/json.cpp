@@ -4,10 +4,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 namespace sz {
 
 const Json* Json::get(const std::string& key) const {
@@ -262,43 +258,6 @@ std::string Json::dump(int indent) const {
     std::string out;
     dump_to(out, indent, 0);
     return out;
-}
-
-bool read_file(const std::wstring& path, std::string& out) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    out.clear();
-    char buf[65536];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-    std::fclose(f);
-    return true;
-}
-
-bool write_file_atomic(const std::wstring& path, const std::string& data) {
-    // the folder may not exist yet (first run): create it, like os.makedirs
-    size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        std::wstring dir = path.substr(0, slash);
-        for (size_t p = dir.find_first_of(L"\\/", 3); ; p = dir.find_first_of(L"\\/", p + 1)) {
-            CreateDirectoryW(dir.substr(0, p).c_str(), nullptr);
-            if (p == std::wstring::npos) break;
-        }
-    }
-    std::wstring tmp = path + L".tmp";
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
-    if (!f) return false;
-    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok) return false;
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-}
-
-bool file_mtime(const std::wstring& path, long long& out) {
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return false;
-    out = (static_cast<long long>(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
-    return true;
 }
 
 }  // namespace sz

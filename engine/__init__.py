@@ -9,7 +9,7 @@ from .zhuyin import SyllableTable
 
 
 def user_dir():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    base = os.path.expanduser("~/Library/Application Support")
     return os.path.join(base, "DualityIME")
 
 

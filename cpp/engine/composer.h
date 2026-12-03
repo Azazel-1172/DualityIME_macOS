@@ -12,6 +12,9 @@
 
 #include "bigram.h"
 #include "config.h"
+#include "ja_composer.h"
+#include "ja_mixed.h"
+#include "ja_user.h"
 #include "lexicon.h"
 #include "lm.h"
 #include "util.h"
@@ -56,7 +59,8 @@ std::vector<Token> tokenize(const std::string& raw, const SyllableTable& table, 
                             bool marks = false,           // marks: EN_MARK where English came before a run (#41)
                             bool lit_keys = false,        // ...punctuation sent as the key typed (half width)
                             bool starts = false,          // starts: 補字提示 on - what Tab completes starts English (#54)
-                            const Picks* picks = nullptr);  // picks: the user's (#60)
+                            const Picks* picks = nullptr,  // picks: the user's (#60)
+                            const JaMixed* ja = nullptr);  // ja: 中日混打 (#36) - pieces scored as romaji
 
 struct Segment {
     int start, length;
@@ -127,7 +131,7 @@ public:
              const BigramModel* bigram, Config& config, const LanguageModel* lm = nullptr);
 
     // ch: printable character typed (already shifted), or special: one of
-    // BACK DEL ENTER ESC LEFT RIGHT UP DOWN HOME END PGUP PGDN TAB STAB.
+    // BACK DEL ENTER ESC LEFT RIGHT UP DOWN HOME END PGUP PGDN TAB STAB, CTRL_BACK (Ctrl+Backspace, #86).
     // Returns true if the key was consumed.
     bool key(std::optional<char32_t> ch, const std::string& special = "", bool caps = false);
     bool type_literal(char32_t ch);
@@ -141,6 +145,9 @@ public:
     void context_lost() {
         lm_context_.clear();
         lm_units_.clear();
+        ja_context_ = -1;  // (中日混打's Japanese context too)
+        ja_sent_ = false;
+        ja_lm_context_.clear();
     }
     void keep_context(const ustr& context, const ustr& units) {  // (engine_main's flush, after reset)
         lm_context_ = context;
@@ -153,6 +160,13 @@ public:
     void warm() const;
     bool toggle_full_width();
     bool toggle_simplified();  // 簡體輸出 (#32): Traditional <-> Simplified, remembered in the settings
+    // 中日混打 (#36) on (the romaji table and dictionary, JaMixed) or off (nullptr): the letters that would be English are
+    // read as romaji and shown as Japanese; what is typed is read again at once
+    void set_japanese(const JaMixed* ja);
+    bool japanese() const { return ja_ != nullptr; }
+    // ...its kana lock (Ctrl+F6 / F7 / F8): "hira" / "kata" show the Japanese pieces as kana, unconverted; "auto"
+    bool set_ja_lock(const std::string& lock);
+    const std::string& ja_lock() const { return ja_lock_; }
     void settings_changed();
     ustr undo_commit();
     std::pair<std::vector<ustr>, int> page_candidates() const;
@@ -168,6 +182,8 @@ public:
     };
     void open_fill();
     void close_fill();
+    // every box closed at once, nothing picked: engine_main's flush (switching to English sends the text as it is, #68)
+    void close_boxes();
     std::optional<FillShown> fill_shown() const;
     void pick_fill(int i);  // item i of the list as shown goes out
     bool can_undo() const { return raw.empty() && last_commit_.has_value(); }
@@ -215,6 +231,13 @@ private:
         ustr reading;      // a candidate's reading (the "next" suggestion: readings, one a character of text)
         std::vector<CustomUnit> units;  // "name": the name's units from syllable s (#14)
         ustr term;  // "term" (簡體輸出, #32): the Mainland word shown for the phrase `text`
+        int pair_start = -1, pair_end = 0;  // "punct" (#53): the bracket that pairs with the mark, -1 none
+        ustr pair_text;                     // ...and what it becomes
+        ustr ja_kana;   // "ja" (中日混打, #36): the romaji token's kana (start: the token's start) ...
+        JaPin ja_pin{};  // ...and the 文節 picked
+        std::vector<JaPhrase> ja_preds;  // "japred" (plan 6): the predictions (start: the token, first: its 文節's kana)
+        bool ja_alt = false;  // "ja" with ja_alt: another prediction (ja_preds[0]) over what Tab took (first..end), #196
+        std::vector<JaPhrase> ja_all;  // ...and all the predictions, kept for the next ↓
     };
     // 簡體輸出 (#32): a Mainland word picked for a phrase: span -> (Taiwan phrase, what is shown for it)
     using TermPicks = std::map<std::pair<int, int>, std::pair<ustr, ustr>>;
@@ -240,9 +263,52 @@ private:
         ustr lm_context;  // what 接續前文選字 read before this commit (#37)
         ustr lm_units;    // ...as units (#41)
         std::vector<std::pair<int, std::string>> syllables;  // the syllables the picks are numbered by: offset, keys
+        int ja_context = -1;  // (中日混打: the context it was typed after and its picks - findings #175)
+        ustr ja_lm_context;   // (...and the model's, plan 5b)
+        std::map<int, std::pair<ustr, std::vector<JaPin>>> ja_pins;
+        // (filled after the brace list above: new members go at the end)
+        std::map<int, std::tuple<int, ustr, ustr, std::string>> mark_from;  // 標點記憶 (#83): mark_from_ as it was
+        std::vector<UserModel::TouchChange> touched;  // #78: the phrases this commit renewed, as they were
+        bool ja_sent = false;  // (中日混打: what was sent before ended in Japanese, findings #189)
+        std::map<int, std::tuple<int, int, std::vector<JaPhrase>>> ja_predicted;  // (what Tab took, findings #202)
+        std::vector<CorrectionMemory::Change> marks;    // 標點記憶 (#83): what this commit learned, as it was
+        std::vector<CorrectionMemory::Change> ja_learned;  // 中日混打's phrases (plan 6) learned, as they were
+        std::vector<CorrectionMemory::Change> ja_picked;   // ...and its picks (選字學習, plan 7), as they were
     };
 
     void clear_input();
+    // 中日混打 (#36): a romaji token shown as plan 2's conversion of its kana (engine/composer.py _ja_*)
+    void ja_piece(const Token& t, ustr& kana, ustr& pending, ustr& spaces) const;
+    std::vector<JaPin> ja_pins_of(const Token& t, const ustr& kana) const;
+    std::vector<JaNode> ja_path(const Token& t, ustr& kana, ustr& pending, ustr& spaces) const;
+    int ja_prev_sid(const Token& t) const;          // a romaji token's context (plan 5, engine/composer.py)
+    int ja_context_after(const Token* last) const;  // ...after sending a text ending in `last`
+    ustr ja_prev_units(const Token& t) const;        // a romaji token's model context (plan 5b)
+    ustr ja_lm_after(const Token* last) const;       // ...after sending a text ending in `last`
+    ustr ja_lm_context_;  // the units of the last Japanese sent, the model's context (plan 5b)
+    int ja_context_ = -1;  // the last Japanese word sent (its bigram number), -1 none
+    bool ja_sent_ = false;  // ...what was sent last ended in Japanese: a mark alone is the Japanese side (#186, #189)
+    bool ends_japanese(const Token* last) const;  // a text ending in last ends in Japanese (romaji, a Japanese-side mark)
+    bool japanese_mark(const Token& tok) const;   // the mark token tok is on the Japanese side (#186, #189)
+    ustr lit_shown(const Token& tok) const;       // a typed punctuation key as shown (標點記憶 unless Japanese side)
+    mutable std::map<int, std::vector<JaNode>> ja_memo_;  // token start -> its path, during one render (#176)
+    mutable std::shared_ptr<JaUser> ja_user_;  // (#36 plan 7: 自訂詞彙 and 選字學習 over this composer's UserModel)
+    JaUser* ja_user() const;                   // ...made on first use, its custom words read again when changed
+    bool ja_memo_on_ = false;
+    ustr ja_text(const Token& t) const;
+    bool is_romaji(const Token& t) const;      // shown as Japanese: it has a lowercase letter (#162)
+    bool shows_chinese(const Token& t) const;  // a syllable, kana, or a CJK character joined (#86)
+    void ctrl_back();                          // Ctrl+Backspace: the run before the caret back to the Chinese (#86)
+    // its keys' kana: digits and a capital's word kept as typed inside it (#169, #172); pending only when pending_ok
+    void ja_kana(const std::string& core, bool pending_ok, ustr& kana, ustr& pending) const;
+    int ja_offset(const Token& t, int k) const;  // characters shown for its first k keys (the caret, #164)
+    const Token* ja_token() const;
+    void ja_candidates(std::vector<ustr>& labels, std::vector<Action>& actions) const;
+    void pick_ja(const Action& a);
+    const JaMixed* ja_ = nullptr;
+    std::string ja_lock_ = "auto";
+    std::map<int, std::pair<ustr, std::vector<JaPin>>> ja_pins_;
+    bool ja_finishing_ = false;
     void refresh(const std::vector<std::pair<int, std::string>>* old_given = nullptr);
     std::vector<Segment> convert_all(const Overrides* instead = nullptr);
     bool overrides_shown(Overrides& out);
@@ -263,12 +329,36 @@ private:
     size_t context_len() const;     // (the characters before a run the model reads, for the tier)  // (#42: what the model reads before a run)
     const LmScorer* lm() const;  // the language model's scorer while 長句選字加強 is on, else nullptr
     void render();
+    void render_text();  // (render without the 中日混打 memo set up)
     ustr as_typed(int start, const std::string& keys) const;
-    ustr lit_text(const ustr& value, const std::string& key) const;
+    ustr lit_text(const ustr& value, const std::string& key) const;  // ...as 標點記憶 has it (#83)
+    ustr lit_base(const ustr& value, const std::string& key) const;  // ...before 標點記憶
+    ustr remembered(const ustr& mark) const;  // what a mark types by 標點記憶 (#83)
+    // 標點記憶 (#83, engine/composer.py): mark_from_'s entry of a mark token while it holds its keys; a swap noted;
+    // a mark sent as remembered used (#78); the marks before upto being sent learned (what changed, for undo)
+    const std::tuple<int, ustr, ustr, std::string>* mark_entry(const Token& tok) const;
+    void note_swap(int start, int end, const std::string& how);
+    void touch_mark(const ustr& def, const ustr& shown);
+    bool japanese_side() const;  // 中日混打: a mark typed here is Japanese (標點記憶 does not hold, findings #186)
+    std::vector<CorrectionMemory::Change> learn_marks(int upto);
+    // #78: the syllables before upto as sent, (reading, character), none between runs; 校正記憶 / 代碼記憶 used
+    std::vector<std::optional<std::pair<ustr, char32_t>>> sent_units(int upto) const;
+    std::vector<CorrectionMemory::Change> touch_corrections(int upto);
+    // 中日混打 (plan 6, engine/composer.py): the hint of the Japanese word at the end, Tab on it, the phrases learned
+    void ja_suggest(const Token& t);
+    void take_ja(const Action& a);
+    void pick_ja_alt(const Action& a);          // another prediction over what Tab took (findings #196)
+    int ja_cut(const Token& t, const ustr& kana, int offset) const;  // raw offset of the keys making kana[:offset], -1
+    // picked (plan 7, may be null): the picks' changes (選字學習 learned with 預測提示 off too)
+    std::vector<CorrectionMemory::Change> ja_learn(int upto, std::vector<CorrectionMemory::Change>* picked = nullptr);
     int syl_offset(int c) const;
     std::vector<int> stops() const;
     int caret_index() const;
     const Token* caret_token() const;
+    std::optional<ustr> shown_mark(const Token* tok) const;  // #53
+    const Token* bracket_partner(const Token& tok) const;
+    bool punct_list();
+    void swap_punct(const Action& a);
     int width(const Token& t) const;
     int tok_offset(int start) const;
     void splice(int p, int q, const std::string& text);
@@ -307,8 +397,8 @@ private:
     void splits(int begin, int end, const std::set<int>& unlit, const std::set<int>& unforce, std::optional<int> skip,
                 std::vector<ustr>& labels, std::vector<Action>& actions) const;
     void open_symbols();
-    void type_symbol(const ustr& sym, bool stay = false, bool join = false);
-    void join_symbol(const ustr& sym);
+    void type_symbol(const ustr& sym, bool stay = false, bool join = false, bool hold = false);
+    void join_symbol(const ustr& sym, const std::optional<ustr>& def = std::nullopt, bool japanese = false);
     void ready_for_key(bool to_end = false);
     void keep_picks_around(int at, const std::function<void()>& edit);
     void marks_before_symbols();
@@ -372,6 +462,8 @@ private:
     bool is_symbol_key(size_t tok) const;
     void auto_commit();
     void commit_head();
+    int lm_action_depth_ = 0;  // (#59: entry points of the action being handled, LmAction in composer.cpp)
+    int cand_index_before_grid_ = 0;  // the list's selection when → spread it out: Esc goes back to it (#68)
     bool key_special(const std::string& special);
     bool key_candidates(std::optional<char32_t> ch, const std::string& special);
     void key_grid(const std::string& special);
@@ -435,6 +527,10 @@ private:
     std::optional<int> caret_;  // raw offset of the syllable / word after the caret; none = at the end
     std::vector<Action> cand_actions_, sugg_actions_, repl_actions_;
     Fixed fixed_;
+    // 中日混打 (plan 6): romaji token start -> (kana begin, end, the predictions) of what Tab took (findings #196)
+    std::map<int, std::tuple<int, int, std::vector<JaPhrase>>> ja_predicted_;
+    // 標點記憶 (#83): start -> (end, the mark's default, what it showed before the first swap, "mem" | "swap" | "partner")
+    std::map<int, std::tuple<int, ustr, ustr, std::string>> mark_from_;
     std::vector<Segment> segments_;
     bool split_taken_ = false;  // (#55: the last refresh took a split of the model's)
     std::map<int, int> wide_;  // token start -> characters shown, where a syllable is not one (width)

@@ -20,7 +20,7 @@ BigramModel::BigramModel(const Lexicon& lexicon, const std::wstring& path) {
     int64_t id = 0;
     ids_.reserve(vocab.size());
     for (auto& p : vocab) ids_[p] = id++;
-    FILE* f = _wfopen(path.c_str(), L"rb");
+    FILE* f = sz_fopen(path.c_str(), L"rb");
     if (!f) return;
     char magic[4];
     uint32_t n = 0, v = 0;

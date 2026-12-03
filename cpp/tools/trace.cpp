@@ -8,26 +8,29 @@
 //     tools/compare.py checks them against tests/photo_frames.json)
 //   sz_trace --places: lines "frame_w frame_h zoom x y w h photo_w photo_h" on stdin, "left top w h" for each
 //     (where the photo goes: tests/photo_places.json)
+//   sz_trace --anim <file>: an animated photo as the DLL reads it (#56): "w h frames loops", then "delay_ms sha1" for
+//     each frame (sha1 of its RGBA bytes, see-through pixels 0 0 0 0), or "still" (tests/test_anim_image.py)
+//   sz_trace --anim-at <file> <ms>...: for each time, "frame next_ms" (the frame shown then, the next change or -1)
 // Script lines: characters as typed, {DOWN} {ENTER} ... special keys,
 // {#5} a numpad key, {CAPS} Caps Lock on/off, {UNDO} take back the last commit,
 // {FW} 全形 on/off, {SC} 簡體輸出 on/off (#32), {RESET} focus change, {CL} context lost (#37), {LB} a literal "{".
+// The language model uses lmq::default_threads() threads for a large batch, as the engine program does (#59);
+// DUALITYIME_LM_THREADS=<n> sets another number (1: one thread, as before #59).
 #include <chrono>
 #include <cstdio>
-#include <crtdbg.h>
-#include <fcntl.h>
-#include <io.h>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <psapi.h>
+#include <CommonCrypto/CommonDigest.h>
 
+#include "../common/anim_image.h"
 #include "../engine/composer.h"
+#include "../engine/ja_bigram.h"
+#include "../engine/ja_convert.h"
 #include "../engine/lm.h"
+#include "../engine/lm_pool.h"
 #include "../tip/photo_frame.h"
 
 using namespace sz;
@@ -74,7 +77,7 @@ static std::string state(const Composer& c, const std::string& extra) {
 // or 2).
 static int lm_check(const char* ids_path, const char* model) {
     std::wstring path = widen(model);
-    if (path.size() < 4 || _wcsicmp(path.c_str() + path.size() - 4, L".bin") != 0) path += L"\\lm.bin";
+    if (path.size() < 4 || sz_wcsicmp(path.c_str() + path.size() - 4, L".bin") != 0) path += L"/lm.bin";
     auto lm = LmModel::load(path);
     if (!lm) {
         std::fprintf(stderr, "no language model in %s\n", model);
@@ -135,7 +138,6 @@ static int lm_check(const char* ids_path, const char* model) {
             out += " | " + std::to_string(mass) + "\n";
         }
     }
-    _setmode(_fileno(stdout), _O_BINARY);
     std::fwrite(out.data(), 1, out.size(), stdout);
     return 0;
 }
@@ -149,19 +151,55 @@ struct KeyTime {
 };
 
 static void print_memory(const char* when) {
-    PROCESS_MEMORY_COUNTERS_EX m = {};
-    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m);
-    std::printf("memory %s: working set %.1f MB, peak working set %.1f MB, private %.1f MB\n", when,
-                m.WorkingSetSize / 1048576.0, m.PeakWorkingSetSize / 1048576.0, m.PrivateUsage / 1048576.0);
+    sz_print_memory(when);  // (macos/engine/files.cpp: the resident size, from the Mach task info)
+}
+
+// sha1 of a frame's RGBA bytes (from premultiplied BGRA; see-through pixels 0 0 0 0), as tests/test_anim_image.py
+static std::string rgba_sha1(const std::vector<uint8_t>& bgra) {
+    std::vector<uint8_t> rgba(bgra.size());
+    for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+        int a = bgra[i + 3];
+        auto un = [&](int c) { return static_cast<uint8_t>(a ? std::min(255, (c * 255 + a / 2) / a) : 0); };
+        rgba[i] = un(bgra[i + 2]);
+        rgba[i + 1] = un(bgra[i + 1]);
+        rgba[i + 2] = un(bgra[i]);
+        rgba[i + 3] = static_cast<uint8_t>(a);
+    }
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH] = {};
+    CC_SHA1(rgba.data(), static_cast<CC_LONG>(rgba.size()), digest);  // (CommonCrypto: Windows' BCryptHash)
+    std::string hex;
+    char b[3];
+    for (unsigned char c : digest) {
+        std::snprintf(b, sizeof b, "%02x", c);
+        hex += b;
+    }
+    return hex;
+}
+
+static int anim(int argc, char** argv) {
+    std::wstring path = widen(argv[2]);
+    AnimImage im;
+    if (!load_anim(path, im, size_t(1) << 31)) {
+        std::printf("still\n");
+        return 0;
+    }
+    if (std::string(argv[1]) == "--anim-at") {
+        for (int i = 3; i < argc; ++i) {
+            long long next = 0;
+            int k = frame_at(im.delays_ms, im.loops, std::atoll(argv[i]), &next);
+            std::printf("%d %lld\n", k, next);
+        }
+        return 0;
+    }
+    std::printf("%d %d %zu %d\n", im.w, im.h, im.frames.size(), im.loops);
+    for (size_t k = 0; k < im.frames.size(); ++k) std::printf("%d %s\n", im.delays_ms[k], rgba_sha1(im.frames[k]).c_str());
+    return 0;
 }
 
 int main(int argc, char** argv) {
-    // (debug builds: a failed check is printed instead of opening a window)
-    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
-    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
     if (argc == 4 && std::string(argv[1]) == "--lm-check") return lm_check(argv[2], argv[3]);
+    if ((argc == 3 && std::string(argv[1]) == "--anim") || (argc >= 3 && std::string(argv[1]) == "--anim-at"))
+        return anim(argc, argv);
     if (argc == 2 && std::string(argv[1]) == "--frames") {
         std::string window;
         int keys, per_line, font;
@@ -188,12 +226,49 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: sz_trace [--time] <data dir> <user.json> <script> [config.json]\n");
         return 2;
     }
+    {
+        int n = lmq::default_threads();
+        if (const char* v = std::getenv("DUALITYIME_LM_THREADS"); v && std::atoi(v) > 0) n = std::atoi(v);
+        lmq::set_threads(n);
+    }
     Clock::time_point started = Clock::now();
     Resources res = Resources::load(widen(argv[1]));
     UserModel user(widen(argv[2]), [] { return 20000; });
     Config config(argc > 4 ? widen(argv[4]) : L"");
     Composer c(*res.table, *res.lexicon, res.english, user, res.bigram.get(), config, res.lm.get());
     if (config.flag("long_sentence")) res.lm->get();  // (as the engine does at start)
+    // (not a setting: "ja_mixed" in the config file types every line in 中日混打, #36 - tools/compare.py)
+    std::unique_ptr<RomajiTable> ja_table;
+    std::unique_ptr<JaDict> ja_dict;
+    std::unique_ptr<JaMixed> ja_mixed;
+    std::unique_ptr<JaBigram> ja_bigram;  // (data\ja_bigram.bin when there, as the engine's JaData and Python's JaMixed.load)
+    std::unique_ptr<LmModel> ja_lm_model;  // (data\ja_lm.bin when there, the same: plan 5b's rescoring)
+    std::unique_ptr<JaPredict> ja_predict;  // (data\ja_predict.bin when there: plan 6's predictions)
+    std::unique_ptr<LmScorer> ja_lm;
+    if (argc > 4) {
+        std::string text;
+        bool ok = false;
+        Json j = read_file(widen(argv[4]), text) ? Json::parse(text, &ok) : Json();
+        const Json* flag = ok ? j.get("ja_mixed") : nullptr;
+        if (flag && flag->is_bool() && flag->as_bool()) {
+            ja_table = RomajiTable::load(widen(argv[1]));
+            ja_dict = JaDict::load(widen(argv[1]));
+            if (ja_table && ja_dict) {
+                ja_mixed = std::make_unique<JaMixed>(*ja_table, *ja_dict);
+                ja_bigram = JaBigram::load(widen(argv[1]), *ja_dict);
+                ja_mixed->bigram = ja_bigram.get();
+                ja_predict = JaPredict::load(widen(argv[1]), *ja_dict);  // (plan 6: the phrase table, as the engine)
+                ja_mixed->predict = ja_predict.get();
+                ja_lm_model = LmModel::load(widen(argv[1]) + L"/ja_lm.bin");
+                if (ja_lm_model) {
+                    ja_lm = std::make_unique<LmScorer>(*ja_lm_model);
+                    ja_mixed->lm = ja_lm.get();
+                    ja_mixed->lm_weight = ja_lm_weight(*ja_lm);
+                }
+                c.set_japanese(ja_mixed.get());
+            }
+        }
+    }
     double load_ms = ms_since(started);
     if (timing) print_memory("after loading");
     std::vector<KeyTime> times;
@@ -266,7 +341,6 @@ int main(int argc, char** argv) {
         for (const KeyTime& k : times) std::printf("key %.4f %d %d\n", k.ms, k.line, k.key);
         return 0;
     }
-    _setmode(_fileno(stdout), _O_BINARY);  // keep plain LF line ends
     std::fwrite(out.data(), 1, out.size(), stdout);
     return 0;
 }

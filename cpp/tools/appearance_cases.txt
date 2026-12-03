@@ -1,4 +1,4 @@
-# e2e-args: -Config cpp\tools\appearance_config.json
+# e2e-args: -Config cpp/tools/appearance_config.json
 # 自訂外觀 (#22) on (夜空's colors, no photo): typing, the candidate list, the bar, the hint and the symbol keyboard
 # work as ever with the custom look
 su3cl3{ENTER} => 你好

@@ -1,7 +1,7 @@
 # End-to-end checks of 簡體輸出 (#32), starting in Simplified mode with its key on (one engine for all lines, so
 # what is picked carries over):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\simplified_cases.txt -Config cpp\tools\simplified_config.json
-# e2e-args: -Config cpp\tools\simplified_config.json
+#   make e2e E2E=cpp/tools/simplified_cases.txt
+# e2e-args: -Config cpp/tools/simplified_config.json
 # a Taiwan word: the characters only; a Mainland word the dictionary lacks; the Mainland word first in the list
 u/3qu04{ENTER} => 影片
 ej; fm {ENTER} => 光驱

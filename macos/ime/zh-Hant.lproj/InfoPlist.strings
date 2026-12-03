@@ -1,0 +1,5 @@
+/* the names macOS shows in the input sources (the Makefile fills in @BUNDLE_ID@) */
+CFBundleName = "兩儀輸入法";
+CFBundleDisplayName = "兩儀輸入法";
+"@BUNDLE_ID@" = "兩儀輸入法";
+"@BUNDLE_ID@.Zhuyin" = "兩儀輸入法";

@@ -1,6 +1,6 @@
 # End-to-end checks of keys put back as English and the syllable picked back (one engine for all lines, so
 # what is remembered carries over):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\put_back_cases.txt
+#   make e2e E2E=cpp/tools/put_back_cases.txt
 # 輸 put back as its keys (gj) from the bar: an English word from then on
 gj {HOME}{UP}{RIGHT}{RIGHT}{ENTER}{END}su3{ENTER} => gj 你
 gj bj4{ENTER} => gj 入

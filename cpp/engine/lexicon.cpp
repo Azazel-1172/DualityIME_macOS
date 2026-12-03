@@ -53,14 +53,14 @@ Lexicon::Lexicon(const std::wstring& path) {
     // Names of well-known people and characters (names.txt next to the dictionary, made by
     // tools/build_names.py): kept apart from entries_, candidates for converting only
     // (phrase_candidates(..., names = true)); bigram.bin numbers the dictionary's words alone.
-    std::wstring names_path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"names.txt";
+    std::wstring names_path = path.substr(0, path.find_last_of(L"/") + 1) + L"names.txt";
     std::string names_text;
     if (read_file(names_path, names_text)) add_names(names_text);
     // the character usually typed right after an English word, by syllable (#42: CP + ㄓˊ is 值)
     std::string after_text;
-    if (read_file(path.substr(0, path.find_last_of(L"\\/") + 1) + L"after_english.txt", after_text))
+    if (read_file(path.substr(0, path.find_last_of(L"/") + 1) + L"after_english.txt", after_text))
         add_after_english(after_text);
-    script_.load(path.substr(0, path.find_last_of(L"\\/") + 1));  // 簡體輸出 (#32): the opencc folder next to it
+    script_.load(path.substr(0, path.find_last_of(L"/") + 1));  // 簡體輸出 (#32): the opencc folder next to it
     ok_ = true;
 }
 
@@ -477,6 +477,31 @@ English load_english(const std::vector<std::wstring>& paths) {
     return e;
 }
 
+std::vector<std::string> load_completion(const std::wstring& path) {
+    std::vector<std::string> out;
+    std::string text;
+    if (!read_file(path, text)) return out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string w = strip(std::string_view(text).substr(pos, nl - pos));
+        pos = nl + 1;
+        if (!w.empty()) out.push_back(std::move(w));
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::vector<std::string>> completion_index(const std::vector<std::string>& everyday,
+                                                                          const std::vector<std::string>& extra) {
+    std::unordered_map<std::string, std::vector<std::string>> index;
+    std::unordered_set<std::string> seen;
+    for (const auto* list : {&everyday, &extra})
+        for (auto& w : *list)
+            if (w.size() >= 5 && seen.insert(w).second) index[w.substr(0, 3)].push_back(w);
+    return index;
+}
+
 ustr reading_key(const ustr& text_in) {
     ustr text = text_in;
     for (auto& c : text)
@@ -510,7 +535,7 @@ int today_days() { return static_cast<int>(std::time(nullptr) / 86400); }
 
 static std::wstring next_to(const std::wstring& path, const wchar_t* name) {
     if (path.empty()) return std::wstring();
-    size_t slash = path.find_last_of(L"\\/");
+    size_t slash = path.find_last_of(L"/");
     return (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + name;
 }
 
@@ -566,14 +591,17 @@ const std::unordered_set<std::string>& CorrectionMemory::codes() const {
     return codes_;
 }
 
-CorrectionMemory::CorrectionMemory(std::wstring path, std::function<int()> today)
-    : path_(std::move(path)), today_(std::move(today)) {}
+CorrectionMemory::CorrectionMemory(std::wstring path, std::function<int()> today, bool flat, size_t keep,
+                                   double min_uses)
+    : flat_(flat), keep_(keep), min_uses_(min_uses), path_(std::move(path)), today_(std::move(today)) {
+    if (flat_) load();  // (標點記憶: always on)
+}
 
-CorrectionMemory::Part CorrectionMemory::parse(const Json& raw) {
+CorrectionMemory::Part CorrectionMemory::parse(const Json& raw, bool flat) {
     // whatever is broken is left out
     Part p;
     if (!raw.is_object()) return p;
-    const Json* part = raw.get(kKeysSection);
+    const Json* part = flat ? &raw : raw.get(kKeysSection);
     if (!part || !part->is_object()) return p;
     const Json* used = part->get("used");
     if (used && !used->is_object()) used = nullptr;
@@ -602,7 +630,7 @@ void CorrectionMemory::load() {
     if (path_.empty() || !read_file(path_, text)) return;
     bool ok = false;
     Json raw = Json::parse(text, &ok);
-    if (ok) data_ = parse(raw);
+    if (ok) data_ = parse(raw, flat_);
 }
 
 void CorrectionMemory::enable(bool on) {
@@ -627,7 +655,7 @@ std::optional<ustr> CorrectionMemory::choice(const std::string& keys) const {
     std::vector<std::pair<double, ustr>> counts;
     for (auto& [c, _] : k->second) counts.emplace_back(count(keys, c), c);
     std::sort(counts.begin(), counts.end(), [](auto& a, auto& b) { return a > b; });  // (as Python's reverse sort)
-    if (counts[0].first >= CORRECTION_MIN_USES && (counts.size() == 1 || counts[0].first > counts[1].first))
+    if (counts[0].first >= min_uses_ && (counts.size() == 1 || counts[0].first > counts[1].first))
         return counts[0].second;
     return std::nullopt;
 }
@@ -647,9 +675,26 @@ std::vector<CorrectionMemory::Change> CorrectionMemory::record(const std::string
     return {Change{keys, choice, was_count, was_day}};
 }
 
+std::vector<CorrectionMemory::Change> CorrectionMemory::touch(const std::string& keys, const ustr& choice) {
+    load();
+    double n = count(keys, choice);
+    std::optional<double> was_count;
+    std::optional<int> was_day;
+    if (auto k = data_.picks.find(keys); k != data_.picks.end())
+        if (auto c = k->second.find(choice); c != k->second.end()) was_count = c->second;
+    if (auto u = data_.used.find(keys); u != data_.used.end())
+        if (auto d = u->second.find(choice); d != u->second.end()) was_day = d->second;
+    if (n < 1 || (was_day && *was_day == today_())) return {};
+    ++version_;
+    data_.picks[keys][choice] = n;
+    data_.used[keys][choice] = today_();
+    return {Change{keys, choice, was_count, was_day}};
+}
+
 void CorrectionMemory::restore(const std::vector<Change>& changes) {
     ++version_;
-    for (auto& [keys, choice, count, day] : changes) {
+    for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
+        auto& [keys, choice, count, day] = *it;
         if (count) data_.picks[keys][choice] = *count;
         else if (auto k = data_.picks.find(keys); k != data_.picks.end()) {
             k->second.erase(choice);
@@ -671,13 +716,89 @@ void CorrectionMemory::forget() {
     save();
 }
 
-void CorrectionMemory::merge(const Json& raw) {
-    // the higher count and the later day of each: the same backup twice adds nothing
+std::vector<CorrectionMemory::Change> CorrectionMemory::learn_only(const std::string& keys, const ustr& choice) {
+    load();
+    auto now = this->choice(keys);
+    if (now && *now == choice) return touch(keys, choice);
+    std::vector<Change> changes;
+    auto p = data_.picks.find(keys);
+    if (p != data_.picks.end()) {
+        std::vector<ustr> others;
+        for (auto& [c, _] : p->second)
+            if (c != choice) others.push_back(c);
+        for (auto& o : others) {
+            std::optional<int> day;
+            auto u = data_.used.find(keys);
+            if (u != data_.used.end()) {
+                auto d = u->second.find(o);
+                if (d != u->second.end()) {
+                    day = d->second;
+                    u->second.erase(d);
+                }
+            }
+            changes.emplace_back(keys, o, p->second[o], day);
+            p->second.erase(o);
+        }
+    }
+    auto rec = record(keys, choice);
+    changes.insert(changes.end(), rec.begin(), rec.end());
+    return changes;
+}
+
+bool CorrectionMemory::forget_choice(const std::string& keys, const ustr& choice) {
+    // 記憶清單 (#65): one choice of these keys deleted; true when it was there (the caller saves)
+    load();
+    auto p = data_.picks.find(keys);
+    if (p == data_.picks.end() || !p->second.count(choice)) return false;
+    p->second.erase(choice);
+    if (p->second.empty()) data_.picks.erase(p);
+    auto u = data_.used.find(keys);
+    if (u != data_.used.end()) {
+        u->second.erase(choice);
+        if (u->second.empty()) data_.used.erase(u);
+    }
+    ++version_;
+    return true;
+}
+
+void CorrectionMemory::merge(const Json& raw, bool last_wins) {
+    // the higher count and the later day of each: the same backup twice adds nothing; last_wins (engine/lexicon.py
+    // JaPickMemory.merge): of each reading the backup's latest way only, taken when it is here already or later than
+    // every way here (then it replaces them), else what is here stays
     load();
     ++version_;
     int today = today_();
-    Part theirs = parse(raw);
-    for (auto& [keys, choices] : theirs.picks)
+    Part theirs = parse(raw, flat_);
+    for (auto& [keys, choices] : theirs.picks) {
+        if (last_wins) {
+            if (choices.empty()) continue;
+            auto u = theirs.used.find(keys);
+            auto day_of = [&](const ustr& c) {
+                if (u != theirs.used.end())
+                    if (auto d = u->second.find(c); d != u->second.end()) return d->second;
+                return today;
+            };
+            const ustr* best = nullptr;
+            for (auto& [c, n] : choices)  // (max by day, then count, then the choice: Python's max over the same key)
+                if (!best || std::make_tuple(day_of(c), n, c) > std::make_tuple(day_of(*best), choices.at(*best), *best))
+                    best = &c;
+            double n = choices.at(*best);
+            int day = day_of(*best);
+            auto mine = data_.picks.find(keys);
+            if (mine != data_.picks.end() && !mine->second.empty() && !mine->second.count(*best)) {
+                int my_day = 0;
+                if (auto mu = data_.used.find(keys); mu != data_.used.end())
+                    for (auto& [_, d] : mu->second) my_day = std::max(my_day, d);
+                if (day <= my_day) continue;
+                data_.picks[keys].clear();
+                data_.used[keys].clear();
+            }
+            double& count = data_.picks[keys][*best];
+            count = std::max(count, n);
+            int& my_day = data_.used[keys][*best];
+            my_day = std::max(my_day, day);
+            continue;
+        }
         for (auto& [c, n] : choices) {
             double& mine = data_.picks[keys][c];
             mine = std::max(mine, n);
@@ -687,6 +808,7 @@ void CorrectionMemory::merge(const Json& raw) {
             int& my_day = data_.used[keys][c];
             my_day = std::max(my_day, day);
         }
+    }
     save();
 }
 
@@ -695,16 +817,19 @@ size_t CorrectionMemory::size() const {
 }
 
 void CorrectionMemory::prune() {
-    std::vector<std::pair<double, std::string>> entries;  // (best, keys)
+    std::vector<std::tuple<double, int, std::string>> entries;  // (best, last day used, keys)
     for (auto& [keys, choices] : data_.picks) {
         double best = 0;
         for (auto& [c, _] : choices) best = std::max(best, count(keys, c));
-        entries.emplace_back(best, keys);
+        int last = 0;
+        if (auto u = data_.used.find(keys); u != data_.used.end())
+            for (auto& [c, d] : u->second) last = std::max(last, d);
+        entries.emplace_back(best, last, keys);
     }
     std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a > b; });
     std::set<std::string> keep;
-    for (size_t i = 0; i < entries.size() && i < KEEP_CORRECTIONS; ++i)
-        if (entries[i].first >= 1) keep.insert(entries[i].second);
+    for (size_t i = 0; i < entries.size() && i < keep_; ++i)
+        if (std::get<0>(entries[i]) >= 1) keep.insert(std::get<2>(entries[i]));
     for (auto k = data_.picks.begin(); k != data_.picks.end();) {
         if (!keep.count(k->first)) {
             data_.used.erase(k->first);
@@ -740,10 +865,15 @@ void CorrectionMemory::save() {
         for (auto& [choice, day] : days) d[to_utf8(choice)] = Json(day);
         used[keys] = std::move(d);
     }
-    Json part = Json::object();
-    part["picks"] = std::move(picks);
-    part["used"] = std::move(used);
-    out[kKeysSection] = std::move(part);
+    if (flat_) {  // (標點記憶: picks and used at the top)
+        out["picks"] = std::move(picks);
+        out["used"] = std::move(used);
+    } else {
+        Json part = Json::object();
+        part["picks"] = std::move(picks);
+        part["used"] = std::move(used);
+        out[kKeysSection] = std::move(part);
+    }
     write_file_atomic(path_, out.dump());
 }
 
@@ -834,15 +964,21 @@ void CustomPickMemory::save() {
 UserModel::UserModel(const std::wstring& path, std::function<int()> today)
     : corrections(next_to(path, L"keys.json"), [this] { return today_(); }),
       custom_picks(next_to(path, L"custom_picks.json"), [this] { return today_(); }),
+      punct(next_to(path, L"punct.json"), [this] { return today_(); }, true),
+      ja_phrases(next_to(path, L"ja_phrases.json"), [this] { return today_(); }, true, 5000),  // (findings #194)
+      ja_picks(next_to(path, L"ja_picks.json"), [this] { return today_(); }, true, 5000, 1),  // (#36 plan 7: once)
       path_(path), today_(std::move(today)) {
     if (!path.empty()) {
-        size_t slash = path.find_last_of(L"\\/");
+        size_t slash = path.find_last_of(L"/");
         custom_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"dictionary.json";
         quick_fill_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"quick_fill.json";
         simplified_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"user_simplified.json";
+        symbols_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"symbols.json";
+        ja_words_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"ja_dictionary.json";
     }
     reload_custom();
     reload_quick_fill();
+    reload_symbols();
     std::string text;
     // 簡體輸出 (#32): what Simplified mode learned (read even when user.json is not there yet)
     if (!simplified_path_.empty() && read_file(simplified_path_, text)) {
@@ -988,6 +1124,52 @@ static bool is_han_text(const ustr& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](char32_t c) { return is_han(c); });
 }
 
+namespace {
+// Python's str.strip(): the characters str.isspace() is true for
+bool py_space(char32_t c) {
+    return c == U' ' || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+ustr py_strip(const ustr& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && py_space(s[b])) ++b;
+    while (e > b && py_space(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+}  // namespace
+
+const std::map<ustr, std::vector<ustr>>& UserModel::ja_words() {
+    // {"format": 1, "words": [[word, reading], ...]} (the settings tool's): a reading not hiragana (ー for a long vowel)
+    // or a word empty is left out; one reading may hold several words, in the file's order, a word given twice once
+    // (engine/lexicon.py UserModel.ja_words)
+    if (ja_words_path_.empty()) return ja_words_;
+    long long mtime = 0;
+    long long now = file_mtime(ja_words_path_, mtime) ? mtime : -1;
+    if (now == ja_words_mtime_) return ja_words_;
+    ja_words_mtime_ = now;
+    ja_words_.clear();
+    std::string text;
+    if (now != -1 && read_file(ja_words_path_, text)) {
+        bool ok = false;
+        Json data = Json::parse(text, &ok);
+        if (ok && data.is_object())
+            if (auto* list = data.get("words"); list && list->is_array())
+                for (auto& row : list->items()) {
+                    if (!row.is_array() || row.items().size() != 2 || !row.items()[0].is_string() ||
+                        !row.items()[1].is_string())
+                        continue;
+                    ustr word = py_strip(from_utf8(row.items()[0].as_string()));
+                    ustr reading = py_strip(from_utf8(row.items()[1].as_string()));
+                    bool kana = !reading.empty();
+                    for (char32_t ch : reading) kana = kana && ((ch >= 0x3041 && ch <= 0x3096) || ch == 0x30FC);
+                    if (word.empty() || !kana) continue;
+                    auto& ws = ja_words_[reading];
+                    if (std::find(ws.begin(), ws.end(), word) == ws.end()) ws.push_back(word);
+                }
+    }
+    return ja_words_;
+}
+
 bool UserModel::reload_quick_fill() {
     // {"format": 1, "items": [["text", "shortcut"], ...]}: rows that are not two strings, or with no text, left out.
     // No file (never saved): the samples; a file, even empty or unreadable: what it holds
@@ -1011,6 +1193,19 @@ bool UserModel::reload_quick_fill() {
                         items.emplace_back(from_utf8(row.items()[0].as_string()), from_utf8(row.items()[1].as_string()));
     }
     quick_fill = std::move(items);
+    return true;
+}
+
+bool UserModel::reload_symbols() {
+    // no file or one breaking a rule: the built-in pages (symbols.cpp SymbolTable::load); true when read again
+    if (symbols_path_.empty()) return false;
+    long long mtime = 0;
+    bool exists = file_mtime(symbols_path_, mtime);
+    int state = exists ? 1 : 0;
+    if (state == symbols_state_ && (!exists || mtime == symbols_mtime_)) return false;
+    symbols_state_ = state;
+    symbols_mtime_ = mtime;
+    symbols = exists ? symbols::SymbolTable::load(symbols_path_) : symbols::SymbolTable();
     return true;
 }
 
@@ -1270,6 +1465,66 @@ std::vector<UserModel::PhraseChange> UserModel::phrases_changed(
     return out;
 }
 
+std::vector<UserModel::TouchChange> UserModel::touch_phrases(
+    const std::vector<std::optional<std::pair<ustr, char32_t>>>& units) {
+    // see engine/lexicon.py touch_phrases
+    std::vector<TouchChange> changed;
+    if (phrases.empty()) return changed;
+    size_t longest = 0;
+    for (auto& [key, _] : phrases) {
+        size_t n = 1 + static_cast<size_t>(std::count(key.begin(), key.end(), U'-'));
+        longest = std::max(longest, n);
+    }
+    int today = today_();
+    for (size_t i = 0; i < units.size(); ++i) {
+        ustr key, phrase;
+        for (size_t n = 1; n <= longest; ++n) {
+            if (i + n > units.size() || !units[i + n - 1]) break;
+            if (n > 1) key += U'-';
+            key += units[i + n - 1]->first;
+            phrase += units[i + n - 1]->second;
+            auto* bucket = phrases.find(key);
+            const double* stored = bucket ? bucket->find(phrase) : nullptr;
+            if (!stored) continue;
+            auto* days = phrase_used.find(key);
+            const int* day = days ? days->find(phrase) : nullptr;
+            double count = phrase_count(key, phrase);
+            if (count < 1 || (day && *day == today)) continue;
+            bool shared = shared_entry(key, phrase);
+            changed.emplace_back(PhraseChange{key, phrase, *stored, day ? std::optional<int>(*day) : std::nullopt}, shared);
+            phrases[key].set(phrase, count);
+            phrase_used[key].set(phrase, today);
+            if (shared) {  // (Simplified mode: a shared pick stays shared - findings #185)
+                shared_phrases_[key].set(phrase, count);
+                shared_used_[key].set(phrase, today);
+            }
+        }
+    }
+    return changed;
+}
+
+bool UserModel::shared_entry(const ustr& key, const ustr& phrase) const {
+    if (!simplified) return false;
+    auto* bucket = simp_phrases_.find(key);
+    return !bucket || !bucket->find(phrase);
+}
+
+void UserModel::restore_touched(const std::vector<TouchChange>& changed) {
+    // (shared as it was when renewed, not as simp_phrases_ has it by now: findings #188)
+    for (auto& [change, was_shared] : changed) {
+        auto& [key, phrase, count, day] = change;
+        bool shared = was_shared && simplified;
+        auto put = [&](OrderedMap<ustr, OrderedMap<ustr, double>>& counts, OrderedMap<ustr, OrderedMap<ustr, int>>& days) {
+            if (count) counts[key].set(phrase, *count);
+            else if (auto* b = counts.find(key)) b->erase(phrase);
+            if (day) days[key].set(phrase, *day);
+            else if (auto* b = days.find(key)) b->erase(phrase);
+        };
+        put(phrases, phrase_used);
+        if (shared) put(shared_phrases_, shared_used_);
+    }
+}
+
 void UserModel::restore_phrases(const std::vector<PhraseChange>& changed) {
     for (auto& [key, phrase, count, day] : changed) {
         if (count) phrases[key].set(phrase, *count);
@@ -1314,6 +1569,9 @@ void UserModel::forget_words(int counter) {
         set_simplified(was_simplified);
         corrections.forget();  // (注音自動校正's habits and 代碼記憶, the setting on or off)
         custom_picks.forget();
+        punct.forget();  // (標點記憶, #83)
+        ja_phrases.forget();  // (日文's phrases, #36 plan 6)
+        ja_picks.forget();    // (日文選字學習, #36 plan 7)
     }
 }
 
@@ -1471,6 +1729,111 @@ void UserModel::forget_emails(int counter) {
     }
 }
 
+namespace {
+// counts[key][value] and days[key][value] removed (an emptied key goes too); true when it was there
+template <class C, class D>
+bool drop_nested(C& counts, D& days, const ustr& key, const ustr& value) {
+    auto* bucket = counts.find(key);
+    if (!bucket || !bucket->contains(value)) return false;
+    bucket->erase(value);
+    if (bucket->empty()) counts.erase(key);
+    if (auto* d = days.find(key)) {
+        d->erase(value);
+        if (d->empty()) days.erase(key);
+    }
+    return true;
+}
+}  // namespace
+
+bool UserModel::forget_items(const Json& items) {
+    // see engine/lexicon.py forget_items: the items with an id above the last applied removed, each kind from where it
+    // is kept (english: user.json's and keys.json's AS_ENGLISH alike), once; a malformed item skipped
+    if (!items.is_array() || path_.empty()) return false;
+    std::wstring forgot_path = path_.substr(0, path_.find_last_of(L"/") + 1) + L"forgot.json";
+    if (forgot_applied < 0) {
+        forgot_applied = 0;
+        std::string text;
+        bool ok = false;
+        if (read_file(forgot_path, text)) {
+            Json raw = Json::parse(text, &ok);
+            const Json* n = ok && raw.is_object() ? raw.get("applied") : nullptr;
+            if (n && n->is_int()) forgot_applied = static_cast<int>(n->as_number());
+        }
+    }
+    auto id_of = [](const Json& it, int& id) {
+        const Json* v = it.is_object() ? it.get("id") : nullptr;
+        if (!v || !v->is_int()) return false;
+        id = static_cast<int>(v->as_number());
+        return true;
+    };
+    int top = -1;
+    for (auto& it : items.items()) {
+        int id;
+        if (id_of(it, id)) top = std::max(top, id);
+    }
+    if (top <= forgot_applied) return false;
+    bool was_simplified = simplified;
+    set_simplified(false);  // (the shared memory itself, not the view Simplified mode lays over it)
+    bool changed = false, keys_changed = false, simp_changed = false, punct_changed = false, ja_picks_changed = false,
+         ja_phrases_changed = false;
+    static const std::set<std::string> kinds = {"pick", "word", "email", "correction", "english", "simp_pick", "simp_term",
+                                                "punct", "ja_pick", "ja_phrase"};
+    for (auto& it : items.items()) {
+        int id;
+        if (!id_of(it, id) || id <= forgot_applied) continue;
+        const Json* kind = it.get("kind");
+        const Json* key = it.get("key");
+        const Json* value = it.get("value");
+        if (!kind || !kind->is_string() || !kinds.count(kind->as_string()) || !key || !key->is_string() || !value ||
+            !value->is_string())
+            continue;
+        const std::string& k = kind->as_string();
+        const std::string& key8 = key->as_string();
+        const std::string& value8 = value->as_string();
+        if (k == "pick") {
+            changed |= drop_nested(phrases, phrase_used, from_utf8(key8), from_utf8(value8));
+        } else if (k == "word" || k == "email") {
+            auto& counts = k == "word" ? words : emails;
+            auto& days = k == "word" ? word_used : email_used;
+            if (counts.erase(key8)) {
+                days.erase(key8);
+                changed = true;
+                if (k == "word") ++words_version_;
+            }
+        } else if (k == "correction") {
+            keys_changed |= corrections.forget_choice(key8, from_utf8(value8));
+        } else if (k == "english") {
+            if (english.erase(key8)) changed = true;
+            keys_changed |= corrections.forget_choice(key8, U("en"));
+        } else if (k == "simp_pick") {
+            simp_changed |= drop_nested(simp_phrases_, simp_used_, from_utf8(key8), from_utf8(value8));
+        } else if (k == "simp_term") {
+            simp_changed |= drop_nested(replacements, replacement_used, from_utf8(key8), from_utf8(value8));
+        } else if (k == "punct") {  // (標點記憶, #83: the mark types its default again)
+            punct_changed |= punct.forget_choice(key8, from_utf8(value8));
+        } else if (k == "ja_pick") {  // (日文選字學習, #36 plan 7: the reading converts as the dictionary has it again)
+            ja_picks_changed |= ja_picks.forget_choice(key8, from_utf8(value8));
+        } else if (k == "ja_phrase") {  // (日文's phrases, #36 plan 7: no longer predicted first)
+            ja_phrases_changed |= ja_phrases.forget_choice(key8, from_utf8(value8));
+        }
+    }
+    if (changed) save();
+    if (simp_changed && !simplified_path_.empty()) save_simplified();
+    if (keys_changed) corrections.save();
+    if (punct_changed) punct.save();
+    if (ja_picks_changed) ja_picks.save();
+    if (ja_phrases_changed) ja_phrases.save();
+    set_simplified(was_simplified);
+    forgot_applied = top;
+    if (!keep_files_) {
+        Json out = Json::object();
+        out["format"] = Json(1);
+        out["applied"] = Json(top);
+        write_file_atomic(forgot_path, out.dump());
+    }
+    return changed || keys_changed || simp_changed || punct_changed || ja_picks_changed || ja_phrases_changed;
+}
+
 void UserModel::import_memory(int counter) {
     // a pick in both keeps the higher count and the later day: the same backup twice adds nothing
     // (see lexicon.py)
@@ -1483,11 +1846,11 @@ void UserModel::import_memory(int counter) {
 
 void UserModel::import_memory_now(int counter) {
     imported = counter;
-    size_t slash = path_.find_last_of(L"\\/");
+    size_t slash = path_.find_last_of(L"/");
     std::wstring path = (slash == std::wstring::npos ? std::wstring() : path_.substr(0, slash + 1)) + L"import-memory.json";
     std::string text;
     if (!read_file(path, text)) return;
-    _wremove(path.c_str());
+    sz_wremove(path.c_str());
     bool ok = false;
     Json data = Json::parse(text, &ok);
     if (!ok || !data.is_object()) return;
@@ -1536,6 +1899,10 @@ void UserModel::import_memory_now(int counter) {
     save();
     if (auto* ac = data.get("keys"); ac) corrections.merge(*ac);  // 校正記憶 / 代碼記憶: their own file, the setting on or off
     if (auto* cp = data.get("custom_picks"); cp) custom_picks.merge(*cp);  // 自訂詞彙 taken with Tab: its own file
+    if (auto* pm = data.get("punct"); pm) punct.merge(*pm);  // 標點記憶 (#83): its own file
+    if (auto* jp = data.get("ja_phrases"); jp) ja_phrases.merge(*jp);  // 日文's phrases (#36 plan 6): its own file
+    if (auto* jk = data.get("ja_picks"); jk) ja_picks.merge(*jk, true);  // 日文選字學習 (#36 plan 7): its own file, the
+    // last way picked of each reading kept (findings #210)
     if (auto* simp = data.get("simplified"); simp && simp->is_object()) {
         // 簡體輸出's own memory (#32): the higher count and the later day, as above (see lexicon.py)
         const Json* simp_used = simp->get("used");

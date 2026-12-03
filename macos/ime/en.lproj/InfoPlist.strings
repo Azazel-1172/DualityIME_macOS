@@ -1,0 +1,5 @@
+/* the names macOS shows in the input sources (the Makefile fills in @BUNDLE_ID@) */
+CFBundleName = "DualityIME";
+CFBundleDisplayName = "DualityIME";
+"@BUNDLE_ID@" = "DualityIME (兩儀輸入法)";
+"@BUNDLE_ID@.Zhuyin" = "DualityIME (兩儀輸入法)";

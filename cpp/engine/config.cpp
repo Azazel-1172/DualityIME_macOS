@@ -23,6 +23,7 @@ const Json& Config::defaults() {
         j["remember_words"] = Json(true);    // remember English words and e-mail addresses typed
         j["forget_words"] = Json(0);         // bumped by the settings tool to clear the typing memory (全部清除)
         j["forget_emails"] = Json(0);        // ...and this one too to clear the remembered e-mail addresses
+        j["forget_list"] = Json::array();    // 記憶清單 (#65): rows deleted in the settings, applied once
         j["import_memory"] = Json(0);        // bumped by the settings tool after it put import-memory.json next to user.json
         j["lookup"] = Json(true);            // 框選查詢: select text, tap Ctrl twice
         j["lookup_size"] = Json("small");    // its window: "small", "medium", "large"
@@ -37,6 +38,17 @@ const Json& Config::defaults() {
         j["simplified"] = Json(false);       // 簡體輸出 (#32): shown and sent in Simplified characters
         j["simplified_hotkey"] = Json(false);  // ...switched with simplified_key too (off: the key goes to the program)
         j["simplified_key"] = Json("Ctrl+F1");
+        // 日文 (#36): off by default; engine/config.py has the same names and values
+        j["ja_enabled"] = Json(false);
+        j["ja_switch_key"] = Json("Ctrl+F2");
+        j["ja_hira_key"] = Json("Ctrl+F6");
+        j["ja_kata_key"] = Json("Ctrl+F7");
+        j["ja_auto_key"] = Json("Ctrl+F8");
+        j["ja_fkeys"] = Json(true);
+        j["ja_space_convert"] = Json(false);
+        j["ja_predict"] = Json(true);
+        j["ja_lm"] = Json(true);  // (長句選字加強 of the Japanese side, plan 7)
+        j["ja_lm_context"] = Json(true);  // (參考剛送出的字 of the Japanese side, #89)
         return j;
     }();
     return d;

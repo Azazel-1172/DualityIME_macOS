@@ -68,8 +68,7 @@ def start(log, command):
     if os.path.exists(log + ".exit"):  # (an earlier job's: set aside, or the watch would end at once)
         os.replace(log + ".exit", log + ".exit.old")
     open(log, "wb").close()
-    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--run", log, "--", *command], creationflags=flags,
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--run", log, "--", *command], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

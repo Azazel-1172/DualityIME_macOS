@@ -1,7 +1,7 @@
 # End-to-end: remembered e-mail addresses (#54): Tab completes in the case typed, the address as typed first, and
 # Chinese gets Chinese hints - English and digits the addresses (one engine for all lines, so what is remembered
 # carries over; a made-up address: its a06 is also the zhuyin 蠻, as the reported one's start was a syllable)
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\email_cases.txt
+#   make e2e E2E=cpp/tools/email_cases.txt
 A06312345@example.org{ENTER} => A06312345@example.org
 # typed in lower case: what was typed as typed, the rest remembered (it came out A063...)
 a063{TAB}{ENTER} => a06312345@example.org

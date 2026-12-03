@@ -1,5 +1,5 @@
 # End-to-end checks of capitals typed with Shift and zhuyin right after them, no space between:
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\capital_cases.txt
+#   make e2e E2E=cpp/tools/capital_cases.txt
 # the lower-case keys after the capitals are zhuyin (they came out PQCej/ 能, UIg;4)
 PQCej/ s/6{ENTER} => PQC功能
 AIej/ s/6{ENTER} => AI功能

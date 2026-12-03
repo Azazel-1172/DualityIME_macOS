@@ -1,5 +1,7 @@
 #include "composer.h"
 
+#include "ja_user.h"
+
 #include "candlayout.h"
 
 #include <algorithm>
@@ -17,6 +19,18 @@
 namespace sz {
 
 namespace {
+
+// (#59) one action of the user counted once for the language model's caches (lm_next_key), however many entry points
+// it passes (key_bar calls key again): each entry point holds one, only the outermost counts
+struct LmAction {
+    explicit LmAction(int& depth) : depth_(depth) {
+        if (depth_++ == 0) lm_next_key();
+    }
+    ~LmAction() { --depth_; }
+    LmAction(const LmAction&) = delete;
+    LmAction& operator=(const LmAction&) = delete;
+    int& depth_;
+};
 
 // keys that become full-width punctuation outside English words
 const std::map<char, ustr>& PUNCT() {
@@ -41,17 +55,64 @@ const std::map<ustr, ustr>& HALF_WIDTH() {
     return m;
 }
 const ustr FULL_SPACE = U"　";
+// #53: a mark in the text being typed, the caret before it, ↓ lists its row (first the mark itself; the user's table,
+// 2026-11-24, docs/superpowers/specs/2026-11-24-switch-punctuation-design.md); nothing is remembered
+const std::map<ustr, std::vector<ustr>>& PUNCT_SWAPS() {
+    static const std::map<ustr, std::vector<ustr>> m = {
+        {U"，", {U"，", U"、", U"；", U"：", U","}}, {U"、", {U"、", U"，", U"；"}}, {U"。", {U"。", U"！", U"？", U"…", U"."}},
+        {U"？", {U"？", U"！", U"。", U"⁇", U"?"}}, {U"！", {U"！", U"？", U"。", U"‼", U"!"}}, {U"：", {U"：", U"；", U"，", U":"}},
+        {U"；", {U"；", U"：", U"，", U";"}}, {U"「", {U"「", U"『", U"（", U"【", U"《", U"〈", U"“"}},
+        {U"」", {U"」", U"』", U"）", U"】", U"》", U"〉", U"”"}}, {U"『", {U"『", U"「", U"（", U"【", U"《", U"〈"}},
+        {U"』", {U"』", U"」", U"）", U"】", U"》", U"〉"}}, {U"（", {U"（", U"〔", U"【", U"「", U"("}},
+        {U"）", {U"）", U"〕", U"】", U"」", U")"}}, {U"……", {U"……", U"…", U"⋯⋯", U"‥", U"——"}},
+        {U"——", {U"——", U"—", U"～", U"－"}}, {U"＼", {U"＼", U"／", U"\\"}}, {U"｜", {U"｜", U"︱", U"|"}},
+    };
+    return m;
+}
+const std::vector<std::pair<ustr, ustr>>& BRACKETS() {  // opening -> closing
+    static const std::vector<std::pair<ustr, ustr>> v = {
+        {U"「", U"」"}, {U"『", U"』"}, {U"（", U"）"}, {U"【", U"】"}, {U"《", U"》"}, {U"〈", U"〉"}, {U"“", U"”"}, {U"〔", U"〕"}, {U"(", U")"},
+    };
+    return v;
+}
+// the rows in the table's order (std::map sorts its keys): the first row holding a mark with no row of its own
+const std::vector<ustr>& PUNCT_ROW_ORDER() {
+    static const std::vector<ustr> v = {U"，", U"、", U"。", U"？", U"！", U"：", U"；", U"「", U"」", U"『", U"』", U"（", U"）",
+                                        U"……", U"——", U"＼", U"｜"};
+    return v;
+}
+ustr opener(const ustr& mark) {
+    // the mark 標點記憶 keeps a mark under (#83): a closing bracket's opening one, any other mark itself
+    for (auto& [o, c] : BRACKETS())
+        if (c == mark) return o;
+    return mark;
+}
+bool is_opening(const ustr& s) {
+    for (auto& [o, c] : BRACKETS())
+        if (o == s) return true;
+    return false;
+}
+bool is_closing(const ustr& s) {
+    for (auto& [o, c] : BRACKETS())
+        if (c == s) return true;
+    return false;
+}
 
 constexpr double COST_PARTIAL = 0.2;
 constexpr double COST_SPACE = 0.3;
 constexpr double SHORT_EN_WORD = -3.2;  // a 1-2 letter word after English is zhuyin if it starts a word this common (up 因為)
 constexpr int SHORT_EN_COMMON = 100;  // ...for a letter (u 個) or one of the 100 most common words (up, no); a rarer 2-letter one, any word (co 黑色)
+constexpr bool SHORT_EN_RARE_TONES = true;  // ...a rarer one's word read with one of the tones other too (Codex el vu/ is 高興, #62)
 constexpr double COST_EN_CHAR = 1.0;
 constexpr double COST_PUNCT_KEY = 0.5;
 constexpr double COST_FORCED_TOKEN = -100.0;
 constexpr double COST_DOUBLE_KEY = 1.0;
 constexpr double COST_REORDERED = 0.4;
 // 注音自動校正 (tuned with tools/autocorrect_eval.py; the same as engine/composer.py)
+// #61: corrections guessing what keys that spell nothing meant (a key next to the right one, a punctuation key out of
+// order): one never holds another up (v3.2 is no 史都); 校正記憶, a key typed twice, a tone left out or digits out of
+// order do, as before (engine/composer.py GUESSES)
+static bool is_guess(const std::string& corrected) { return corrected == "adjacent" || corrected == "punct"; }
 constexpr double COST_ADJACENT = 1.5;  // a syllable read with one key swapped for the one next to it (si3 = 你), only
                                        // with Chinese right before or after it (not gpt4 = 神4, pythong = 嗯thong)
 constexpr double COST_NO_TONE = 1.0;  // a syllable typed without its tone key, another one right after it (5k1u0 = 這邊)
@@ -159,6 +220,14 @@ static bool refine_of(const std::string& tier, double& w, double& m) {
 constexpr size_t REFINE_CHARS = 4;
 constexpr double REFINE_D_MAX = 3.0;
 constexpr double REFINE_MIN_WEIGHT = -8.0;
+// 在 or 再 at a single-character place (#24, engine/composer.py REFINE_ZAI): w, θ and the first character's θ of the
+// tier, 再 when d + w·u > θ
+static bool zai_rule_of(const std::string& tier, double& w, double& theta, double& theta0) {
+    if (tier == "light") { w = 2.0; theta = -2.4; theta0 = -1.3; return true; }
+    if (tier == "plus") { w = 3.0; theta = -3.8; theta0 = -2.3; return true; }
+    if (tier == "max") { w = 1.5; theta = -2.8; theta0 = -2.3; return true; }
+    return false;
+}
 
 // punctuation keys that are zhuyin -> punctuation (, . ;)
 std::map<char, ustr> zhuyin_punct(const SyllableTable& table) {
@@ -316,6 +385,7 @@ constexpr double EN_KNOWN_AFTER = -0.6; // ...it follows an English word (look u
 constexpr double EN_CAPITAL = 0.3;      // each letter of a run with a capital in it, no word: surely English
 constexpr double EN_UNKNOWN = 1.0;      // each letter of a run that is no word (asdf, pime)
 constexpr double EN_DIGIT = 1.4;        // each digit (python3, h264)
+constexpr double EN_DIGIT_SYLLABLE = 3.0;  // English holding a digit key that starts a syllable after a letter (#75)
 constexpr double EN_SYMBOL = 1.0;       // each other key inside (setup.exe, abc@example.com)
 constexpr double EN_LEARNED = -1.0;     // the user picked these keys as English before
 constexpr double EN_SWITCH = 2.8;       // zhuyin right after English with no space (python是)
@@ -431,10 +501,30 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
                                 const English& english, const std::set<int>& forced, bool after_english,
                                 bool digits_as_zhuyin, const std::set<int>& chinese, const Lexicon* lexicon,
                                 const std::set<int>& breaks, const std::set<int>& exact, bool text_start = true,
-                                bool starts = false) {
+                                bool starts = false, const JaMixed* ja = nullptr) {
     // exact: raw offsets where a syllable is not autocorrected; text_start: the run is the text's start (not after a cut);
     // starts: 補字提示 is on (#54)
     const size_t n = raw.size();
+    // (#75) digit keys right after a lower-case letter (capitals are codes: MP5k) that start, with the keys after them,
+    // a whole syllable with its tone (the 1 of tab1j3, the 5 of google5l3): English holding one pays EN_DIGIT_SYLLABLE
+    // (engine/composer.py syllable_digits); syllable_digits_before[x]: how many of them before x
+    // (keys with no digit, most of them: no array made - tokenize runs many times a key)
+    const bool any_digit = raw.find_first_of("0123456789") != std::string::npos;
+    std::vector<int> syllable_digits_before(any_digit ? n + 1 : 0, 0);
+    for (size_t p = 0; any_digit && p < n; ++p) {
+        bool is = false;
+        if (p > 0 && raw[p] >= '0' && raw[p] <= '9' && !table.is_tone_key(raw[p]) && raw[p - 1] >= 'a' && raw[p - 1] <= 'z')
+            for (size_t k = p + 3; k <= std::min(n, p + 5) && !is; ++k) {
+                // (a key after the digit that is no digit, a tone that is no space: ps5 + space, a54 stay codes)
+                if (raw[k - 1] == ' ') continue;
+                bool body_digits = true;
+                for (size_t q = p + 1; q < k - 1; ++q) body_digits = body_digits && raw[q] >= '0' && raw[q] <= '9';
+                if (body_digits) continue;
+                auto s = table.parse_syllable(std::string_view(raw).substr(p, k - p));
+                is = s && s->second;
+            }
+        syllable_digits_before[p + 1] = syllable_digits_before[p] + (is ? 1 : 0);
+    }
     // The cheapest split of raw[:j] whose last token is zhuyin right after English with no space - English cut short
     // there, not English the user asked for (state 1) - and the cheapest of all the others (state 0), in the order
     // first reached: as one they lost to a longer English token whose switch was still to come (Session + 能, #42;
@@ -459,10 +549,12 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
     size_t cur = 0;        // the split the tokens offered now come after
     bool cur_open = false;  // ...and it ends in English with no space after it (set with cur)
     static const std::unordered_set<std::string> none;
-    const auto& learned = user ? user->english : none;
-    const auto& mine = user ? user->sure_english() : none;  // 自訂詞彙's English words, and the ones sent twice
+    // (中日混打, #36: no English typed in that mode - the user's English and codes, completion's starts, #75's rule off)
+    const auto& learned = user && !ja ? user->english : none;
+    const auto& mine = user && !ja ? user->sure_english() : none;  // 自訂詞彙's English words, and the ones sent twice
     // 代碼記憶: codes the user put back as typed twice are English too (mp3, not 允), the setting on or off
-    const auto& codes = user ? user->corrections.codes() : none;
+    const auto& codes = user && !ja ? user->corrections.codes() : none;
+    if (ja) starts = false;
     auto zh_punct = zhuyin_punct(table);
     // 注音自動校正 leaves English alone (see protected_offsets)
     const std::set<int> guarded =
@@ -475,13 +567,17 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
     // so sugata + 頁, not sugat + 滅)
     // common: only a word scored at least this, also one the dictionary reads with one of the tones
     // other (因為 is ㄧㄣ ㄨㄟˋ there; typed ㄨㄟˊ)
-    auto starts_phrase = [&](size_t j, const ustr& reading, std::optional<double> common = std::nullopt) {
+    // tones (no common): any word, one read with one of the tones other too (#62)
+    auto starts_phrase = [&](size_t j, const ustr& reading, std::optional<double> common = std::nullopt,
+                             bool tones = false) {
         if (!lexicon) return false;
         for (size_t k = j + 2; k <= std::min(j + MAX_SYL_KEYS, n); ++k) {
             auto nxt = table.parse_syllable(rv0.substr(j, k - j));
             if (!nxt) continue;
             if (!common) {
-                if (!lexicon->lookup({reading, nxt->first}).empty()) return true;
+                if (!lexicon->lookup({reading, nxt->first}).empty() ||
+                    (tones && !lexicon->other_tones_words({reading, nxt->first}).empty()))
+                    return true;
                 continue;
             }
             for (auto& [p, s] : lexicon->lookup({reading, nxt->first}))
@@ -708,12 +804,33 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
                 }
                 // (digit keys read as zhuyin only in the normal order: 2024 is a number)
                 bool as_typed = parsed && (parsed->second || !(ordered_only || all_digit(rv.substr(i, j - 1 - i))));
+                // #61: the syllables before (the path ending at node cur) hold up a guess at i: they lean on something -
+                // the last no guess (is_guess), or a guess right after syllables that do (我你.2 is 我你都; v3 of v3.2,
+                // at the start, leans on nothing) - and keys from a punctuation key never lean on digits out of order,
+                // which may turn back into a number (817.2 is no 817都 nor 817偶) (engine/composer.py holds)
+                // (a punctuation key out of order with no digit among its keys stands on its own - ;e is 剛 anywhere -
+                // no guess here: ;e du3 is 剛你, findings #86)
+                auto holds = [&](size_t at) {
+                    if (cur == 0 || (nodes[cur].tok.corrected == "order" && zh_punct.count(raw[at]) > 0)) return false;
+                    for (size_t p = cur; p != 0; p = nodes[p].prev) {
+                        const Token& t = nodes[p].tok;
+                        if (t.kind != Kind::Zh) return false;
+                        if (!is_guess(t.corrected)) return true;
+                        if (t.corrected == "punct") {
+                            bool digit = false;
+                            for (size_t x = 1; x + 1 < t.raw.size(); ++x)
+                                if (is_digit(t.raw[x])) digit = true;
+                            if (!digit) return true;
+                        }
+                    }
+                    return false;
+                };
                 // 注音自動校正: a punctuation key out of order after all when the keys after it spell
                 // nothing (;e is ㄍㄤ: 剛; ,u3 stays ,以) - and with digits among them, only after
-                // Chinese (你.2 is 你都; no.2 stays)
+                // Chinese that holds it up (你.2 is 你都; no.2 stays, and v3.2 too, #61)
                 bool punct_order = parsed && !as_typed && ordered_only && correct &&
                                    !table.parse_syllable(rv.substr(i + 1, j - i - 1));
-                bool after_zh = cur != 0 && nodes[cur].tok.kind == Kind::Zh;
+                bool after_zh = holds(i);
                 for (size_t k = i + 1; punct_order && !after_zh && k + 1 < j; ++k)
                     if (is_digit(raw[k])) punct_order = false;
                 if (as_typed)
@@ -757,9 +874,24 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
                     }
                     // (a key becomes a tone key only with no digit after it: gpt4 is not 神4, h264 not 此64)
                     auto near = table.adjacent_parses(rv.substr(i, j - i), j < n && !is_digit(raw[j]));
-                    bool context = cur != 0 && nodes[cur].tok.kind == Kind::Zh;
+                    // (next to a syllable: Chinese before it that holds it up, or one after it that stands on its own -
+                    // never two guesses at the start holding each other up: v3.2 is no 史都 nor 使偶, #61)
+                    // stands: not keys from a punctuation key out of order with digits (.2 of v3.2: it would lean on
+                    // this guess itself), unless picked as a syllable (校正記憶) (engine/composer.py stands)
+                    auto stands = [&](size_t k) {
+                        auto p = table.parse_syllable(rv.substr(j, k - j));
+                        if (!p) return false;
+                        bool digit = false;
+                        for (size_t x = j + 1; x + 1 < k; ++x)
+                            if (is_digit(raw[x])) digit = true;
+                        if (p->second || zh_punct.count(raw[j]) == 0 || !digit) return true;
+                        if (!memory || contains(exact, static_cast<int>(j))) return false;
+                        auto got = memory->choice(raw.substr(j, k - j));
+                        return got && !got->empty() && *got != AS_ENGLISH;
+                    };
+                    bool context = holds(i);
                     for (size_t k = j + 2; !near.empty() && !context && k <= std::min(j + MAX_SYL_KEYS, n); ++k)
-                        if (table.parse_syllable(rv.substr(j, k - j))) context = true;
+                        if (stands(k)) context = true;
                     if (!near.empty() && context) {
                         double cost = COST_ADJACENT + crosses(i, j);
                         // the most common of the syllables it may be (si3: 你, not 抹); the words
@@ -861,14 +993,22 @@ std::vector<Token> tokenize_run(const std::string& raw, const SyllableTable& tab
                 auto r = english.rank.find(lower(piece));
                 bool common = j - i == 1 || (r != english.rank.end() && r->second < SHORT_EN_COMMON);
                 if (zh && zh->second &&
-                    starts_phrase(j + 1, zh->first, common ? std::optional<double>(SHORT_EN_WORD) : std::nullopt))
+                    starts_phrase(j + 1, zh->first, common ? std::optional<double>(SHORT_EN_WORD) : std::nullopt,
+                                  SHORT_EN_RARE_TONES))
                     word_after = false;
             }
-            double cost = english_piece_cost(piece, english, learned, word_after, mine, contains(exact, ii) ? none : codes);
+            // (中日混打, #36: the piece as romaji - still being typed if it reaches the end)
+            double cost = ja ? ja->piece_cost(piece, j == n)
+                             : english_piece_cost(piece, english, learned, word_after, mine, contains(exact, ii) ? none : codes);
             if (starts && word_start && j == end && user && user->is_completion_start(piece)) cost = std::min(cost, EN_LEARNED);
+            // (#75: a digit inside that starts a syllable; not for keys picked or remembered as English)
+            if (!ja && any_digit && cost > EN_LEARNED && syllable_digits_before[j] - syllable_digits_before[i + 1] > 0)
+                cost += EN_DIGIT_SYLLABLE;
             cost += bonus + crosses(i, j);
-            if (j == end && sp != std::string::npos)
+            if (j == end && sp != std::string::npos) {
+                if (ja) cost += ja->space_cost;  // (中日混打: a space after it is likelier a first tone)
                 offer(i, j + 1, cost, Token{Kind::En, piece + " ", U(piece + " "), ii});
+            }
             else
                 offer(i, j, cost, Token{Kind::En, piece, U(piece), ii});
         }
@@ -1730,7 +1870,7 @@ std::vector<Token> tokenize(const std::string& raw, const SyllableTable& table, 
                             const Fixed* fixed, const Lexicon* lexicon, const std::set<int>* breaks,
                             const std::set<int>* exact, const Fixed* taken, const BigramModel* bigram,
                             const LmScorer* lm, const ustr* sent, size_t context_len, bool marks, bool lit_keys,
-                            bool starts, const Picks* picks) {
+                            bool starts, const Picks* picks, const JaMixed* ja) {
     // literal: raw offsets of keys that are always themselves (numpad); fixed: keys shown
     // as picked from the replacement bar (ㄏㄠˇ, clˇ); taken: keys read as a syllable picked
     // from the list (注音自動校正: si3 as ㄋㄧˇ). They cut the text in two.
@@ -1760,7 +1900,7 @@ std::vector<Token> tokenize(const std::string& raw, const SyllableTable& table, 
     };
     if (cuts.empty())
         return checked(tokenize_run(raw, table, user, english, forced, after_english, digits_as_zhuyin, chinese,
-                                    lexicon, brk, ex, true, starts));
+                                    lexicon, brk, ex, true, starts, ja));
     // sorted like Python's: by (a, b), then in the order given
     std::sort(cuts.begin(), cuts.end(), [](const Cut& x, const Cut& y) {
         if (x.a != y.a) return x.a < y.a;
@@ -1785,7 +1925,7 @@ std::vector<Token> tokenize(const std::string& raw, const SyllableTable& table, 
                 if (start <= x && x < cut.a) e.insert(x - start);
             auto part = tokenize_run(raw.substr(start, cut.a - start), table, user, english, f,
                                      after_english && start == 0, digits_as_zhuyin, c, lexicon, b, e, start == 0 || spaced,
-                                     starts);
+                                     starts, ja);
             for (auto& t : part) {
                 t.start += start;
                 tokens.push_back(std::move(t));
@@ -2537,6 +2677,53 @@ static std::vector<Segment> refine(std::vector<Segment> path, const std::vector<
             if (v > m && (!best.count(i) || v > best[i].first)) best[i] = {v, ch};
         }
     }
+    // 在 and 再 (#24): at a single-character place written either (and left so above), the tier's own rule decides
+    // between them - 再 when d + w·u > θ, d and u of 再 against 在 (zai_rule_of; engine/composer.py _refine)
+    double zw = 0, theta = 0, theta0 = 0;
+    if (zai_rule_of(lm.model().tier, zw, theta, theta0)) {
+        const char32_t ZAI = U'在', AGAIN = U'再';
+        std::vector<std::tuple<int, char32_t, double>> pairs;  // (place, the path's character, d of 再 against 在)
+        std::vector<ustr> ztexts;                              // (each place's text with 再, then with 在)
+        for (size_t j = 0; j < path.size(); ++j) {
+            const int i = path[j].start;
+            if (path[j].length != 1) continue;
+            const char32_t p = path[j].phrase[0];
+            if (p != ZAI && p != AGAIN) continue;
+            if (auto b = best.find(i); b != best.end() && b->second.second != ZAI && b->second.second != AGAIN) continue;
+            bool picked = false;
+            for (auto& [span, _] : overrides)
+                if (span.first <= i && i < span.first + span.second) picked = true;
+            if (picked) continue;
+            std::optional<double> wz, wa;
+            for (auto& [ph, s] : phrase_candidates({readings[i]}, lexicon, nullptr, false)) {
+                if (ph.size() == 1 && ph[0] == AGAIN) wz = s;  // (the last, as a Python dict of them)
+                if (ph.size() == 1 && ph[0] == ZAI) wa = s;
+            }
+            if (!wz || !wa) continue;
+            auto hz = path, ha = path;
+            hz[j].phrase = ustr(1, AGAIN);
+            ha[j].phrase = ustr(1, ZAI);
+            auto own_z = own(hz, i, corpus_unigram(bigram, lexicon, hz[j].phrase, *wz));
+            auto own_a = own(ha, i, corpus_unigram(bigram, lexicon, ha[j].phrase, *wa));
+            if (!own_z || !own_a) continue;
+            pairs.push_back({i, p, *own_z - *own_a});
+            ustr tz = text, ta = text;
+            tz[i] = AGAIN;
+            ta[i] = ZAI;
+            ztexts.push_back(std::move(tz));
+            ztexts.push_back(std::move(ta));
+        }
+        if (!pairs.empty()) {
+            std::vector<int64_t> lp = lm.units_logp_many(ztexts);
+            for (size_t q = 0; q < pairs.size(); ++q) {
+                auto& [i, p, d] = pairs[q];
+                double u = static_cast<double>(lp[2 * q] - lp[2 * q + 1]) / (1024 * LN10);
+                char32_t want = d + zw * u > (i == 0 ? theta0 : theta) ? AGAIN : ZAI;
+                if (want != p) best[i] = {std::numeric_limits<double>::infinity(), want};
+                else best.erase(i);
+            }
+        }
+    }
     for (auto& seg : path)
         if (auto it = best.find(seg.start); it != best.end() && seg.length == 1) seg.phrase = ustr(1, it->second.second);
     return path;
@@ -2621,10 +2808,11 @@ std::vector<Segment> convert(const std::vector<ustr>& readings, const Lexicon& l
 
 Resources Resources::load(const std::wstring& data_dir) {
     Resources r;
-    r.lexicon = std::make_unique<Lexicon>(data_dir + L"\\lexicon.txt");
+    r.lexicon = std::make_unique<Lexicon>(data_dir + L"/lexicon.txt");
     r.table = std::make_unique<SyllableTable>(*r.lexicon);
-    r.english = load_english({data_dir + L"\\english.txt", data_dir + L"\\english_tech.txt"});
-    r.bigram = std::make_unique<BigramModel>(*r.lexicon, data_dir + L"\\bigram.bin");
+    r.english = load_english({data_dir + L"/english.txt", data_dir + L"/english_tech.txt"});
+    r.english.complete = completion_index(r.english.by_rank, load_completion(data_dir + L"/english_complete.txt"));
+    r.bigram = std::make_unique<BigramModel>(*r.lexicon, data_dir + L"/bigram.bin");
     r.lm = std::make_unique<LanguageModel>(data_dir, *r.lexicon);
     return r;
 }
@@ -2637,6 +2825,7 @@ Composer::Composer(SyllableTable& table, const Lexicon& lexicon, const English& 
     table_.autocorrect = config.flag("autocorrect");
     table_.set_custom(user.custom_order);  // (the readings of 個人詞庫 are syllables too)
     user.corrections.enable(true);  // (代碼記憶 counts with the setting off too)
+    user.forget_items(config.get("forget_list"));  // 記憶清單 (#65): rows deleted while the engine was off
     user.import_memory(config.number("import_memory"));  // a backup restored while the engine was off
     user.set_simplified(config.flag("simplified"));  // 簡體輸出 (#32)
     reset();
@@ -2644,6 +2833,9 @@ Composer::Composer(SyllableTable& table, const Lexicon& lexicon, const English& 
 
 void Composer::reset() {
     context_word_.reset();
+    ja_context_ = -1;  // (中日混打, plan 5)
+    ja_sent_ = false;
+    ja_lm_context_.clear();
     lm_context_.clear();
     lm_units_.clear();
     after_english_ = false;
@@ -2698,6 +2890,9 @@ bool Composer::lit_keys() const {
 
 void Composer::clear_input() {
     raw.clear();
+    ja_pins_.clear();      // 中日混打 (#36): romaji token start -> (its kana when picked, the pins)
+    ja_predicted_.clear();
+    ja_finishing_ = false;  // ...true while being sent: the pending letters made kana
     overrides_.clear();
     term_picks_.clear();
     replaced_.clear();
@@ -2707,6 +2902,7 @@ void Composer::clear_input() {
     exact_.clear();
     taken_.clear();
     pending_.clear();
+    mark_from_.clear();
     literal_.clear();
     caps_.clear();
     caps_lock_ = false;
@@ -2738,8 +2934,379 @@ void Composer::drop_mainland_picks() {
     drop_orphans();
 }
 
+// ---- 中日混打 (#36): a romaji token shown as plan 2's conversion of its kana (engine/composer.py _ja_*) ----
+
+void Composer::set_japanese(const JaMixed* ja) {
+    if (ja != ja_) {
+        ja_ = ja;
+        ja_pins_.clear();
+        ja_predicted_.clear();  // (as the pins: what Tab took, findings #196)
+        refresh();
+    }
+}
+
+void Composer::ja_piece(const Token& t, ustr& kana, ustr& pending, ustr& spaces) const {
+    // (kana, letters still pending, spaces after); pending only while it is the end of the text and not being sent
+    size_t core_len = t.raw.find_last_not_of(' ');
+    core_len = core_len == std::string::npos ? 0 : core_len + 1;
+    spaces = from_utf8(t.raw.substr(core_len));
+    bool at_end = t.start + static_cast<int>(t.raw.size()) == static_cast<int>(raw.size()) && !ja_finishing_;
+    ja_kana(t.raw.substr(0, core_len), at_end, kana, pending);
+}
+
+void Composer::ja_kana(const std::string& core, bool pending_ok, ustr& kana, ustr& pending) const {
+    // the kana of a romaji token's keys: its lowercase runs through the romaji table, its digits (with . , : / -
+    // between digits: 3.5, 2026-11-26) and a word begun with a capital (Tokyo) kept as typed inside the kana - the
+    // conversion goes over all of it (私は20歳, 3時に; findings #162, #169, #172); pending only when the keys end in
+    // romaji and pending_ok (engine/composer.py _ja_kana)
+    kana.clear();
+    pending.clear();
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
+    size_t i = 0, n = core.size();
+    while (i < n) {
+        size_t j = i + 1;
+        if (upper(core[i])) {
+            while (j < n && is_alpha(core[j])) ++j;
+            kana += from_utf8(core.substr(i, j - i));
+        } else if (digit(core[i])) {
+            while (j < n && digit(core[j])) ++j;
+            while (j + 1 < n && std::string(".,:/-").find(core[j]) != std::string::npos && digit(core[j + 1])) {
+                j += 2;
+                while (j < n && digit(core[j])) ++j;
+            }
+            kana += from_utf8(core.substr(i, j - i));
+        } else {
+            while (j < n && !upper(core[j]) && !digit(core[j])) ++j;
+            ustr run = from_utf8(core.substr(i, j - i));
+            if (j == n && pending_ok) {
+                auto r = ja_->table.to_kana(run);
+                kana += r.first;
+                pending = r.second;
+                return;
+            }
+            kana += ja_->table.finish(run);
+        }
+        i = j;
+    }
+}
+
+std::vector<JaPin> Composer::ja_pins_of(const Token& t, const ustr& kana) const {
+    // the pins picked in this token, while its kana up to them is still what they were picked in
+    std::vector<JaPin> out;
+    auto it = ja_pins_.find(t.start);
+    if (it == ja_pins_.end()) return out;
+    const ustr& kept = it->second.first;
+    for (auto& p : it->second.second)
+        if (kana.substr(0, std::min<size_t>(p.end, kana.size())) == kept.substr(0, std::min<size_t>(p.end, kept.size())))
+            out.push_back(p);
+    return out;
+}
+
+JaUser* Composer::ja_user() const {
+    // (#36 plan 7, engine/composer.py _ja_user)
+    if (!ja_user_ || ja_user_->model() != &user) ja_user_ = std::make_shared<JaUser>(&user);
+    ja_user_->refresh();
+    return ja_user_.get();
+}
+
+std::vector<JaNode> Composer::ja_path(const Token& t, ustr& kana, ustr& pending, ustr& spaces) const {
+    ja_piece(t, kana, pending, spaces);
+    if (kana.empty()) return {};
+    if (ja_memo_on_) {  // (during one render: a piece converted once)
+        auto it = ja_memo_.find(t.start);
+        if (it != ja_memo_.end()) return it->second;
+    }
+    int prev = ja_->bigram ? ja_prev_sid(t) : -1;
+    JaUser* user_layer = ja_user();
+    std::vector<JaNode> path;
+    if (ja_->lm && config.flag("ja_lm")) {  // (plan 5b: rescored by the model; plan 7: its 長句選字加強 setting)
+        auto paths = ja_nbest(kana, ja_->d, ja_pins_of(t, kana), {}, ja_->bigram, prev, JA_NBEST_K, JA_NBEST_N,
+                              user_layer);
+        const LmScorer* view = ja_->lm->view(ja_prev_units(t));
+        path = paths[ja_rescore(paths, *view, ja_->lm_weight)].first;
+        // (plan 7: the user's ways of writing, after the model; a pick where it says so)
+        if (!path.empty()) path = user_layer->apply(path, ja_pins_of(t, kana), ja_->d, view, ja_->lm);
+    } else {
+        path = ja_convert(kana, ja_->d, ja_pins_of(t, kana), {}, ja_->bigram, prev, user_layer).first;
+        if (!path.empty()) path = user_layer->apply(path, ja_pins_of(t, kana), ja_->d);
+    }
+    if (ja_memo_on_) ja_memo_[t.start] = path;
+    return path;
+}
+
+int Composer::ja_prev_sid(const Token& t) const {
+    // the last word of the Japanese token right before it in this text, or - first in the text - the last Japanese
+    // word sent; none after anything else (a Chinese syllable, a mark)
+    size_t i = 0;
+    while (i < tokens.size() && tokens[i].start != t.start) ++i;
+    if (i == 0 || i == tokens.size()) return ja_context_;
+    const Token& before = tokens[i - 1];
+    if (!is_romaji(before)) return -1;
+    ustr kana, pending, spaces;
+    auto path = ja_path(before, kana, pending, spaces);
+    return path.empty() ? -1 : ja_word_sid(ja_->d, ja_->bigram, path.back());
+}
+
+ustr Composer::ja_prev_units(const Token& t) const {
+    // as ja_prev_sid: the units of the Japanese token right before it in this text, or - first in the text - the
+    // Japanese sent before; nothing after anything else (engine/composer.py _ja_prev_units)
+    size_t i = 0;
+    while (i < tokens.size() && tokens[i].start != t.start) ++i;
+    // (#89: 參考剛送出的字 off - not the Japanese sent before; the token before in this text still counts)
+    if (i == 0 || i == tokens.size()) return config.flag("ja_lm_context") ? ja_lm_context_ : ustr();
+    const Token& before = tokens[i - 1];
+    if (!is_romaji(before)) return ustr();
+    ustr kana, pending, spaces, text;
+    for (auto& n : ja_path(before, kana, pending, spaces)) text += n.surface;
+    ustr u = ja_units(text);
+    return u.size() > JA_LM_CONTEXT ? u.substr(u.size() - JA_LM_CONTEXT) : u;
+}
+
+ustr Composer::ja_lm_after(const Token* last) const {
+    // that romaji token's Japanese as units (the last JA_LM_CONTEXT); none after anything else, a kana lock or a
+    // sentence end (engine/composer.py _ja_lm_after)
+    if (!ja_ || !ja_->lm || !last || !is_romaji(*last) || ja_lock_ != "auto") return ustr();
+    ustr kana, pending, spaces;
+    auto path = ja_path(*last, kana, pending, spaces);
+    if (path.empty()) return ustr();
+    const ustr& s = path.back().surface;
+    if (!s.empty() && (s.back() == U'。' || s.back() == U'？' || s.back() == U'！')) return ustr();
+    ustr text;
+    for (auto& n : path) text += n.surface;
+    ustr u = ja_units(text);
+    return u.size() > JA_LM_CONTEXT ? u.substr(u.size() - JA_LM_CONTEXT) : u;
+}
+
+int Composer::ja_context_after(const Token* last) const {
+    if (!ja_ || !ja_->bigram || !last || !is_romaji(*last) || ja_lock_ != "auto") return -1;
+    ustr kana, pending, spaces;
+    auto path = ja_path(*last, kana, pending, spaces);
+    if (path.empty()) return -1;
+    const ustr& s = path.back().surface;
+    if (!s.empty() && (s.back() == U'。' || s.back() == U'？' || s.back() == U'！')) return -1;
+    return ja_word_sid(ja_->d, ja_->bigram, path.back());
+}
+
+bool Composer::set_ja_lock(const std::string& lock) {
+    if ((lock == "auto" || lock == "hira" || lock == "kata") && lock != ja_lock_) {
+        ja_lock_ = lock;
+        if (ja_) render();
+    }
+    return true;
+}
+
+ustr Composer::ja_text(const Token& t) const {
+    ustr kana, pending, spaces, out;
+    if (ja_lock_ != "auto") {  // (a kana lock: the kana as typed, no conversion)
+        ja_piece(t, kana, pending, spaces);
+        return (ja_lock_ == "hira" ? kana : ja_to_katakana(kana)) + pending + spaces;
+    }
+    for (auto& n : ja_path(t, kana, pending, spaces)) out += n.surface;
+    return out + pending + spaces;
+}
+
+bool Composer::is_romaji(const Token& t) const {
+    // a token shown as Japanese: one with a lowercase letter (findings #162); the rest - 3.5, 2026-11-26, ABC - shows
+    // as 中英混打 shows it. Inside it digits and a word begun with a capital stay as typed (ja_kana, #169, #172)
+    if (!ja_ || t.kind != Kind::En) return false;
+    for (char c : t.raw)
+        if (c >= 'a' && c <= 'z') return true;
+    return false;
+}
+
+int Composer::ja_offset(const Token& t, int k) const {
+    // characters shown for the first k keys of a romaji token (the caret inside it, findings #164): the conversion's
+    // words whose kana the keys before the caret have made - letters not kana yet count for nothing, findings #173 - a
+    // word the caret is inside up to its start
+    size_t core_len = t.raw.find_last_not_of(' ');
+    int core = core_len == std::string::npos ? 0 : static_cast<int>(core_len) + 1;
+    ustr kana, pending, spaces;
+    std::vector<JaNode> path;
+    if (ja_lock_ != "auto") ja_piece(t, kana, pending, spaces);
+    else path = ja_path(t, kana, pending, spaces);
+    int done = core - static_cast<int>(pending.size());  // (keys made kana; the pending ones after them as typed)
+    ustr formed, rest;
+    ja_kana(t.raw.substr(0, static_cast<size_t>(std::max(0, std::min(k, done)))), true, formed, rest);
+    int at_kana = static_cast<int>(formed.size());
+    int shown = 0, at = 0;
+    if (ja_lock_ != "auto") {
+        shown = static_cast<int>(kana.size());
+        at = std::min(at_kana, shown);
+    } else {
+        bool past = false;
+        for (auto& n : path) {
+            shown += static_cast<int>(n.surface.size());
+            if (n.end > at_kana) past = true;
+            if (!past) at += static_cast<int>(n.surface.size());
+        }
+    }
+    if (k <= done) return at;
+    return shown + std::min(k, core) - done + std::max(0, k - core);  // (in the pending letters, then the spaces)
+}
+
+const Token* Composer::ja_token() const {
+    // the romaji token the caret is in or before (the last one at the end), or none
+    if (!ja_ || tokens.empty()) return nullptr;
+    const Token* t = caret_ ? caret_token() : &tokens.back();
+    return t && is_romaji(*t) ? t : nullptr;
+}
+
+void Composer::ja_candidates(std::vector<ustr>& labels, std::vector<Action>& actions) const {
+    // ↓ on a romaji token: the candidates of its 文節 at the caret (the last at the end), as 純日文's
+    labels.clear();
+    actions.clear();
+    const Token* t = ja_token();
+    if (!t) return;
+    ustr kana, pending, spaces;
+    auto path = ja_path(*t, kana, pending, spaces);
+    if (path.empty()) return;
+    JaComposer jc(ja_->table, ja_->d, config, nullptr, nullptr, 0, nullptr, nullptr, ja_user());  // (its custom words)
+    jc.set_state(kana, path, ja_pins_of(*t, kana));
+    auto segs = jc.segments();
+    JaSegment seg = segs.back();
+    if (caret_) {  // (the caret's kana offset in the token: the kana of the keys before it)
+        int keys = std::max(0, *caret_ - t->start);
+        size_t core_len = t->raw.find_last_not_of(' ');  // (as ja_offset: the kana its keys have made)
+        core_len = core_len == std::string::npos ? 0 : core_len + 1;
+        ustr formed, rest;
+        ja_kana(t->raw.substr(0, std::min(core_len, static_cast<size_t>(keys))), true, formed, rest);
+        int at = static_cast<int>(formed.size());
+        for (auto& s : segs)
+            if (s.begin <= at && at < s.end) {
+                seg = s;
+                break;
+            }
+    }
+    // (on what Tab took, its pin still there: the other predictions first - findings #196)
+    auto pr = ja_predicted_.find(t->start);
+    // (...while it is still the end of the text, as Tab took it - findings #201)
+    if (pr != ja_predicted_.end() && std::get<0>(pr->second) == seg.begin && std::get<1>(pr->second) == seg.end &&
+        std::get<1>(pr->second) == static_cast<int>(kana.size()) && pending.empty() && t == &tokens.back()) {  // (#203)
+        bool pinned = false;
+        for (auto& q : ja_pins_of(*t, kana))
+            if (q.begin == seg.begin && q.end == seg.end) pinned = true;
+        if (pinned)
+            for (auto& ph : std::get<2>(pr->second)) {
+                jc.kana_lock = ja_lock_;
+                ustr text = jc.shown(ph);
+                if (text == seg.surface || std::find(labels.begin(), labels.end(), text) != labels.end()) continue;
+                labels.push_back(text);
+                Action a;
+                a.type = "ja";
+                a.start = t->start;
+                a.ja_kana = kana;
+                a.ja_alt = true;
+                a.first = seg.begin;
+                a.end = seg.end;
+                a.ja_preds = {ph};
+                a.ja_all = std::get<2>(pr->second);
+                actions.push_back(a);
+            }
+    }
+    for (auto& [text, pin] : jc.candidates_for(seg)) {
+        if (std::find(labels.begin(), labels.end(), text) != labels.end()) continue;
+        labels.push_back(text);
+        Action a;
+        a.type = "ja";
+        a.start = t->start;
+        a.ja_kana = kana;
+        a.ja_pin = pin;
+        actions.push_back(a);
+    }
+}
+
+int Composer::ja_cut(const Token& t, const ustr& kana, int offset) const {
+    // see engine/composer.py _ja_cut
+    size_t end = t.raw.find_last_not_of(' ');
+    std::string core = end == std::string::npos ? std::string() : t.raw.substr(0, end + 1);
+    if (offset >= static_cast<int>(kana.size())) return t.start + static_cast<int>(core.size());
+    for (size_t k = 0; k <= core.size(); ++k) {
+        ustr formed, pending;
+        ja_kana(core.substr(0, k), true, formed, pending);
+        if (pending.empty() && formed == kana.substr(0, static_cast<size_t>(offset))) return t.start + static_cast<int>(k);
+    }
+    return -1;
+}
+
+void Composer::pick_ja_alt(const Action& a) {
+    // see engine/composer.py _pick_ja_alt
+    const Token* t = nullptr;
+    for (auto& x : tokens)
+        if (x.start == a.start) t = &x;
+    if (!t) return;
+    const ustr& kana = a.ja_kana;
+    int b = a.first, e = a.end;
+    int cut_b = ja_cut(*t, kana, b), cut_e = ja_cut(*t, kana, e);
+    const JaPhrase& ph = a.ja_preds[0];
+    auto keys = ja_->table.to_romaji(ph.reading);
+    if (cut_b < 0 || cut_e < 0 || !keys) return;
+    ustr k2, p2, s2;
+    auto path = ja_path(*t, k2, p2, s2);
+    const JaNode* first = nullptr;
+    const JaNode* lastn = nullptr;
+    for (auto& n : path)
+        if (b <= n.begin && n.end <= e) {
+            if (!first) first = &n;
+            lastn = &n;
+        }
+    int lid = ph.lid >= 0 ? ph.lid : (first ? first->lid : ja_->d.unknown_id);
+    int rid = ph.rid >= 0 ? ph.rid : (lastn ? lastn->rid : ja_->d.unknown_id);
+    raw = raw.substr(0, static_cast<size_t>(cut_b)) + to_utf8(*keys) + raw.substr(static_cast<size_t>(cut_e));
+    ustr new_kana = kana.substr(0, static_cast<size_t>(b)) + ph.reading + kana.substr(static_cast<size_t>(e));
+    std::vector<JaPin> pins;
+    auto it = ja_pins_.find(a.start);
+    if (it != ja_pins_.end()) {
+        const ustr& kept = it->second.first;
+        for (auto& q : it->second.second)
+            if (q.end <= b && kana.substr(0, std::min<size_t>(q.end, kana.size())) ==
+                                  kept.substr(0, std::min<size_t>(q.end, kept.size())))
+                pins.push_back(q);
+    }
+    JaComposer jc(ja_->table, ja_->d, config);
+    jc.kana_lock = ja_lock_;
+    int end = b + static_cast<int>(ph.reading.size());
+    pins.push_back(JaPin{b, end, jc.shown(ph), lid, rid});
+    ja_pins_[a.start] = {new_kana, pins};
+    ja_predicted_[a.start] = {b, end, a.ja_all};
+    close_candidates();
+    caret_.reset();
+    refresh();
+}
+
+void Composer::pick_ja(const Action& a) {
+    // a Japanese candidate picked: its 文節 shows it from now on (kept while the kana up to it stays)
+    if (a.ja_alt) {  // (another prediction over what Tab took, findings #196)
+        pick_ja_alt(a);
+        return;
+    }
+    JaPin pin = a.ja_pin;
+    for (auto& t : tokens)  // (#36 plan 7: what it teaches when sent, from the words it replaces - as 純日文's pick)
+        if (t.start == a.start) {
+            ustr kana, pending, spaces;
+            pin.learn = ja_learned_from_pick(a.ja_kana, ja_path(t, kana, pending, spaces), pin, ja_->d);
+            break;
+        }
+    std::vector<JaPin> pins;
+    auto it = ja_pins_.find(a.start);
+    if (it != ja_pins_.end()) {
+        const ustr& kept = it->second.first;
+        for (auto& p : it->second.second)
+            if ((p.end <= pin.begin || p.begin >= pin.end) &&
+                a.ja_kana.substr(0, std::min<size_t>(p.end, a.ja_kana.size())) ==
+                    kept.substr(0, std::min<size_t>(p.end, kept.size())))
+                pins.push_back(p);
+    }
+    pins.push_back(pin);
+    std::stable_sort(pins.begin(), pins.end(), [](const JaPin& x, const JaPin& y) { return x.begin < y.begin; });
+    ja_pins_[a.start] = {a.ja_kana, pins};
+    close_candidates();
+    render();
+}
+
 bool Composer::toggle_simplified() {
     // 簡體輸出 (#32): what is being typed and an open list turn at once (see engine/composer.py)
+    LmAction action(lm_action_depth_);
     config.save("simplified", Json(!config.flag("simplified")));
     user.set_simplified(config.flag("simplified"));
     if (!config.flag("simplified")) drop_mainland_picks();
@@ -2753,6 +3320,7 @@ bool Composer::toggle_simplified() {
 void Composer::settings_changed() {
     user.forget_words(config.number("forget_words"));
     user.forget_emails(config.number("forget_emails"));
+    user.forget_items(config.get("forget_list"));  // 記憶清單 (#65)
     user.import_memory(config.number("import_memory"));
     if (user.simplified != config.flag("simplified")) {  // 簡體輸出 switched in the settings (#32)
         user.set_simplified(config.flag("simplified"));
@@ -3090,6 +3658,20 @@ const Token* Composer::english_before(size_t k) const {
 }
 
 void Composer::render() {
+    // (中日混打: each romaji piece converted once per update - its context is the piece before it, findings #176)
+    ja_memo_.clear();
+    ja_memo_on_ = true;
+    struct Off {
+        Composer* c;
+        ~Off() {
+            c->ja_memo_on_ = false;
+            c->ja_memo_.clear();
+        }
+    } off{this};
+    render_text();
+}
+
+void Composer::render_text() {
     std::map<int, ustr> chars;
     plain_chars_.clear();
     std::set<int> hidden;  // syllables a shorter Mainland word leaves with nothing shown (位元組 as 字节: 組)
@@ -3125,7 +3707,11 @@ void Composer::render() {
         } else if (t.kind == Kind::Partial) {
             text += zhuyin_preview ? t.value : as_typed(t.start, t.raw);
         } else if (t.kind == Kind::Lit) {
-            text += lit_text(t.value, t.raw);
+            text += lit_shown(t);
+        } else if (is_romaji(t)) {  // 中日混打 (#36): a romaji piece shown as Japanese
+            ustr shown = ja_text(t);
+            text += shown;
+            wide_[t.start] = static_cast<int>(shown.size());
         } else {
             ustr typed = as_typed(t.start, to_utf8(t.value));
             text += config.flag("full_width") ? to_full_width(typed) : typed;
@@ -3140,7 +3726,8 @@ void Composer::render() {
     }
     cursor = caret_ ? tok_offset(*caret_) : static_cast<int>(composition.size());
     suggest();
-    if (user.simplified) {  // (shown in Simplified characters; what Tab takes is in sugg_actions_, #32)
+    // (shown in Simplified characters; what Tab takes is in sugg_actions_, #32 - not a Japanese hint, plan 6)
+    if (user.simplified && !(!sugg_actions_.empty() && sugg_actions_[0].type == "japred")) {
         for (auto& s : suggestions) s = lexicon_.script().to_simplified(s);
         if (!segments_.empty()) {
             const Segment& last = segments_.back();
@@ -3175,7 +3762,28 @@ ustr Composer::as_typed(int start, const std::string& keys) const {
 }
 
 ustr Composer::lit_text(const ustr& value, const std::string& key) const {
-    // punctuation and spaces in the width the user chose (key: what was typed)
+    // punctuation and spaces in the width the user chose (key: what was typed), a mark as 標點記憶 has it (#83)
+    return remembered(lit_base(value, key));
+}
+
+ustr Composer::remembered(const ustr& mark) const {
+    // the choice in effect for a mark (a closing bracket: the closing one of the choice for its opening one); itself
+    // when there is none, or for a space (engine/composer.py _remembered)
+    if (mark.empty() || std::all_of(mark.begin(), mark.end(), [](char32_t c) { return c == U' ' || c == U'\u3000'; }))
+        return mark;
+    ustr o = opener(mark);
+    auto choice = user.punct.choice(to_utf8(o));
+    if (!choice || *choice == o) return mark;
+    if (o != mark) {
+        for (auto& [op, cl] : BRACKETS())
+            if (op == *choice) return cl;
+        return mark;
+    }
+    return *choice;
+}
+
+ustr Composer::lit_base(const ustr& value, const std::string& key) const {
+    // punctuation and spaces in the width the user chose, before 標點記憶
     if (value == U" ") return config.text("space") == "full" || config.flag("full_width") ? FULL_SPACE : U" ";
     if (config.flag("full_width")) return value;
     if (config.text("punctuation") == "half") return U(key);  // the key as typed (, < ! _)
@@ -3206,6 +3814,335 @@ int Composer::caret_index() const {
     return c;
 }
 
+static bool is_ascii(const ustr& s) {
+    for (char32_t ch : s)
+        if (ch >= 128) return false;
+    return true;
+}
+
+static ustr half_of(const ustr& mark) {
+    // a mark's half-width form: itself when ASCII, HALF_WIDTH's (。 is .); else empty. (Only HALF_WIDTH: ／ as / would be
+    // a mark in no row, with no way back - findings #182.)
+    if (is_ascii(mark)) return mark;
+    auto h = HALF_WIDTH().find(mark);
+    return h != HALF_WIDTH().end() ? h->second : ustr{};
+}
+
+static std::vector<ustr> punct_choices(const ustr& shown) {
+    // the marks a mark shown so can become (#53), itself first; empty when it is in no row. A half-width one (a value
+    // of HALF_WIDTH: , . ? ...) takes its full-width mark's row with itself first; one with no row of its own (【 … ⁇,
+    // picked from a row) every row holding it, merged in the table's order, itself first - whichever row it came from,
+    // the way back is there (findings #110, #113: … is in 。's row and in ……'s)
+    std::vector<const std::vector<ustr>*> rows;
+    auto it = PUNCT_SWAPS().find(shown);
+    if (it != PUNCT_SWAPS().end()) rows.push_back(&it->second);
+    if (rows.empty())
+        for (auto& [full, half] : HALF_WIDTH())
+            if (half == shown) {
+                auto r = PUNCT_SWAPS().find(full);
+                if (r != PUNCT_SWAPS().end()) rows.push_back(&r->second);
+                break;
+            }
+    if (rows.empty())
+        for (auto& key : PUNCT_ROW_ORDER()) {
+            auto& r = PUNCT_SWAPS().at(key);
+            if (std::find(r.begin(), r.end(), shown) != r.end()) rows.push_back(&r);
+        }
+    if (rows.empty()) return {};
+    std::vector<ustr> out{shown};
+    for (auto* row : rows)
+        for (auto& m : *row)
+            if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+    // (each width its own, the user 2026-11-26: a full-width mark lists the full-width marks of its rows, a half-width
+    // one their half-width marks; nothing when nothing else is left)
+    std::vector<ustr> kept;
+    if (is_ascii(shown)) {
+        for (auto& m : out) {
+            ustr h = half_of(m);
+            if (!h.empty() && std::find(kept.begin(), kept.end(), h) == kept.end()) kept.push_back(h);
+        }
+    } else {
+        for (auto& m : out)
+            if (!is_ascii(m)) kept.push_back(m);
+    }
+    if (kept.size() < 2) return {};
+    return kept;
+}
+
+static std::optional<ustr> bracket_partner_text(const ustr& /*old_text*/, const ustr& new_text) {
+    // what the other bracket of a pair becomes when one becomes new_text (#53); none when it is no bracket (a row
+    // holds only openings or only closings: old and new are on one side)
+    for (auto& [o, c] : BRACKETS()) {
+        if (o == new_text) return c;
+        if (c == new_text) return o;
+    }
+    return std::nullopt;
+}
+
+std::optional<ustr> Composer::shown_mark(const Token* tok) const {
+    // the text a mark token shows (#53): a typed punctuation key in the width chosen, a joined one as joined
+    if (!tok) return std::nullopt;
+    if (tok->kind == Kind::Lit) return lit_shown(*tok);
+    if (tok->kind == Kind::Fix) return tok->value;
+    return std::nullopt;
+}
+
+const Token* Composer::bracket_partner(const Token& tok) const {
+    // the other bracket of the pair tok opens or closes (#53): for an opening one the first of its own closing ones
+    // after it at depth 0, for a closing one the last of its own opening ones before it - brackets of another kind in
+    // between do not count (findings #109: 「好:)」); only marks in the text. nullptr: alone
+    ustr mine = *shown_mark(&tok), other;
+    bool open = is_opening(mine);
+    for (auto& [o, c] : BRACKETS())
+        if (open ? o == mine : c == mine) other = open ? c : o;
+    std::vector<const Token*> marks;
+    for (auto& t : tokens) {
+        auto s = shown_mark(&t);
+        if (s && (*s == mine || *s == other)) marks.push_back(&t);
+    }
+    auto at = std::find(marks.begin(), marks.end(), &tok);
+    if (at == marks.end()) return nullptr;
+    int step = open ? 1 : -1, depth = 0;
+    for (long long k = (at - marks.begin()) + step; k >= 0 && k < static_cast<long long>(marks.size()); k += step) {
+        if (*shown_mark(marks[static_cast<size_t>(k)]) == mine) {
+            ++depth;
+        } else if (depth == 0) {
+            return marks[static_cast<size_t>(k)];
+        } else {
+            --depth;
+        }
+    }
+    return nullptr;
+}
+
+bool Composer::punct_list() {
+    // the caret before a mark that is in the table (#53): its row as the candidates
+    if (!caret_) return false;  // (at the end: the last character's, as before - the user's 移到想改的字前方再按下)
+    const Token* tok = caret_token();
+    auto shown = shown_mark(tok);
+    std::vector<ustr> row = shown ? punct_choices(*shown) : std::vector<ustr>{};
+    if (row.empty()) return false;
+    const Token* partner = is_opening(*shown) || is_closing(*shown) ? bracket_partner(*tok) : nullptr;
+    std::vector<Action> actions;
+    for (auto& text : row) {
+        Action a;
+        a.type = "punct";
+        a.start = tok->start;
+        a.end = tok->start + static_cast<int>(tok->raw.size());
+        a.text = text;
+        if (partner) {
+            if (auto other = bracket_partner_text(*shown, text)) {
+                a.pair_start = partner->start;
+                a.pair_end = partner->start + static_cast<int>(partner->raw.size());
+                a.pair_text = *other;
+            }
+        }
+        actions.push_back(std::move(a));
+    }
+    candidates = row;
+    cand_actions_ = std::move(actions);
+    cand_index = 0;
+    return true;
+}
+
+void Composer::swap_punct(const Action& a) {
+    // a mark picked from its row (#53): shown so from now on (fixed, as the replacement bar keeps what it puts), the
+    // bracket it pairs with too; the caret past it; nothing learned
+    std::vector<std::tuple<int, int, ustr>> swaps{{a.start, a.end, a.text}};
+    if (a.pair_start >= 0) swaps.emplace_back(a.pair_start, a.pair_end, a.pair_text);
+    for (size_t i = 0; i < swaps.size(); ++i)  // (標點記憶, #83: before the swap shows)
+        note_swap(std::get<0>(swaps[i]), std::get<1>(swaps[i]), i == 0 ? "swap" : "partner");
+    for (auto& [s, e, t] : swaps) {
+        Fixed fixed;
+        for (auto& [b, v] : fixed_)
+            if (v.first <= s || b >= e) fixed[b] = v;
+        fixed[s] = {e, t};
+        fixed_ = std::move(fixed);
+    }
+    candidates.clear();
+    cand_actions_.clear();
+    refresh();
+    caret_past(a.end);
+}
+
+const std::tuple<int, ustr, ustr, std::string>* Composer::mark_entry(const Token& tok) const {
+    auto it = mark_from_.find(tok.start);
+    if (it == mark_from_.end() || std::get<0>(it->second) != tok.start + static_cast<int>(tok.raw.size())) return nullptr;
+    return &it->second;
+}
+
+void Composer::note_swap(int start, int end, const std::string& how) {
+    // a mark at start about to be swapped (#83): its default and what it showed before the first swap kept
+    const Token* tok = nullptr;
+    for (auto& t : tokens)
+        if (t.start == start) {
+            tok = &t;
+            break;
+        }
+    if (!tok) return;
+    if (auto* v = mark_entry(*tok); v && std::get<3>(*v) == "ja") return;  // (the Japanese side, findings #186)
+    if (auto* v = mark_entry(*tok); v && std::get<3>(*v) != "mem") {
+        mark_from_[start] = {end, std::get<1>(*v), std::get<2>(*v), how};
+        return;
+    }
+    auto* v = mark_entry(*tok);
+    ustr def = v ? std::get<1>(*v) : tok->kind == Kind::Lit ? lit_base(tok->value, tok->raw) : tok->value;
+    auto shown = shown_mark(tok);
+    mark_from_[start] = {end, def, shown ? *shown : ustr(), how};
+}
+
+bool Composer::japanese_side() const {
+    // see engine/composer.py _japanese_side
+    if (!ja_) return false;
+    int at = caret_ ? *caret_ : static_cast<int>(raw.size());
+    const Token* before = nullptr;
+    for (auto& t : tokens) {
+        if (t.start >= at) break;
+        before = &t;
+    }
+    if (before) return is_romaji(*before);
+    return ja_sent_;  // (kept at the send: the context is cleared after 。 and with the katakana lock, #189)
+}
+
+bool Composer::ends_japanese(const Token* last) const {
+    if (!ja_ || !last) return false;
+    bool mark = last->kind == Kind::Lit || (last->kind == Kind::Fix && last->raw == std::string(1, NAME_MARK_KEY));
+    return is_romaji(*last) || (mark && japanese_mark(*last));  // (only a mark by those before it, #191)
+}
+
+bool Composer::japanese_mark(const Token& tok) const {
+    // see engine/composer.py _japanese_mark
+    if (!ja_) return false;
+    if (auto* v = mark_entry(tok); v && std::get<3>(*v) == "ja") return true;
+    long k = -1;
+    for (size_t i = 0; i < tokens.size(); ++i)
+        if (&tokens[i] == &tok) k = static_cast<long>(i);
+    while (k > 0) {
+        --k;
+        const Token& t = tokens[static_cast<size_t>(k)];
+        if (t.kind == Kind::Lit || (t.kind == Kind::Fix && t.raw == std::string(1, NAME_MARK_KEY))) continue;
+        return is_romaji(t);
+    }
+    return ja_sent_;
+}
+
+ustr Composer::lit_shown(const Token& tok) const {
+    ustr base = lit_base(tok.value, tok.raw);
+    return japanese_mark(tok) ? base : remembered(base);
+}
+
+void Composer::touch_mark(const ustr& def, const ustr& shown) {
+    // a mark sent as 標點記憶 had it (#83 with #78): used today
+    if (!shown.empty() && def != shown && shown == remembered(def))
+        if (!user.punct.touch(to_utf8(opener(def)), opener(shown)).empty()) user.punct.save();
+}
+
+std::vector<CorrectionMemory::Change> Composer::learn_marks(int upto) {
+    // see engine/composer.py _learn_marks
+    std::vector<CorrectionMemory::Change> changes;
+    for (auto& tok : tokens) {
+        if (tok.start >= upto) break;
+        auto shown = shown_mark(&tok);
+        if (!shown || shown->empty() ||
+            std::all_of(shown->begin(), shown->end(), [](char32_t c) { return c == U' ' || c == U'\u3000'; }))
+            continue;
+        ustr def, first;
+        std::string how;
+        if (auto* v = mark_entry(tok)) {
+            def = std::get<1>(*v);
+            first = std::get<2>(*v);
+            how = std::get<3>(*v);
+        } else if (tok.kind == Kind::Lit && !japanese_mark(tok)) {
+            def = lit_base(tok.value, tok.raw);
+            first = *shown;
+            how = "mem";
+        } else {
+            continue;
+        }
+        std::vector<CorrectionMemory::Change> c;
+        if (how == "swap" && *shown != first) {
+            auto row = punct_choices(def);
+            if (*shown == def || std::find(row.begin(), row.end(), *shown) != row.end())
+                c = user.punct.record(to_utf8(opener(def)), opener(*shown));
+        } else if (how == "mem" && *shown != def && *shown == remembered(def)) {
+            c = user.punct.touch(to_utf8(opener(def)), opener(*shown));
+        }
+        changes.insert(changes.end(), c.begin(), c.end());
+    }
+    if (!changes.empty()) user.punct.save();
+    return changes;
+}
+
+std::vector<std::optional<std::pair<ustr, char32_t>>> Composer::sent_units(int upto) const {
+    // see engine/composer.py _sent_units
+    std::map<int, char32_t> chars;
+    for (auto& seg : segments_)
+        if (static_cast<int>(seg.phrase.size()) == seg.length)
+            for (int k = 0; k < seg.length; ++k) chars[seg.start + k] = seg.phrase[static_cast<size_t>(k)];
+    std::vector<std::optional<std::pair<ustr, char32_t>>> units;
+    int idx = 0;
+    for (auto& t : tokens) {
+        if (t.start >= upto) break;
+        if (t.kind == Kind::Zh) {
+            auto ch = chars.find(idx);
+            if (ch != chars.end() && idx < static_cast<int>(readings.size()))
+                units.emplace_back(std::make_pair(readings[static_cast<size_t>(idx)], ch->second));
+            else
+                units.emplace_back(std::nullopt);
+            ++idx;
+        } else if (!units.empty() && units.back()) {
+            units.emplace_back(std::nullopt);
+        }
+    }
+    return units;
+}
+
+std::vector<CorrectionMemory::Change> Composer::touch_corrections(int upto) {
+    // see engine/composer.py _touch_corrections
+    auto& memory = user.corrections;
+    std::vector<CorrectionMemory::Change> changes;
+    if (!memory.loaded()) return changes;
+    const auto& codes = memory.codes();
+    auto add = [&](std::vector<CorrectionMemory::Change> c) { changes.insert(changes.end(), c.begin(), c.end()); };
+    for (size_t k = 0; k < tokens.size(); ++k) {
+        const Token& t = tokens[k];
+        if (t.start >= upto) break;
+        std::string keys = rstrip(t.raw);
+        if (t.kind == Kind::En) {
+            if (!exact_.count(t.start) && codes.count(keys)) {
+                add(memory.touch(keys, U("en")));
+                continue;
+            }
+            // (as typed, no syllable there: 817 a number - findings #184 - and digits right after English, CP56)
+            if (table_.autocorrect || is_code(keys)) {
+                auto c = memory.choice(keys);
+                if (c && c->empty()) add(memory.touch(keys, U("")));
+            }
+            for (size_t i = 1; i < keys.size(); ++i)
+                if (all_alpha(keys.substr(0, i)) && !std::isalpha(static_cast<unsigned char>(keys[i]))) {
+                    std::string split = split_keys(keys.substr(0, i), keys.substr(i));
+                    auto c = memory.choice(split);
+                    if (c && c->empty()) add(memory.touch(split, U("")));
+                    break;
+                }
+            continue;
+        }
+        if (t.kind != Kind::Zh) continue;
+        if (const Token* before = english_before(k)) {
+            std::string split = split_keys(before->raw, keys);
+            auto choice = memory.choice(split);
+            if (choice && !choice->empty() && t.value == *choice) add(memory.touch(split, *choice));
+        }
+        if (!(table_.autocorrect || is_code(keys)) || exact_.count(t.start)) continue;
+        auto choice = memory.choice(keys);
+        if (!choice || *choice == U("en")) continue;
+        if ((choice->empty() && t.corrected.empty()) || (!choice->empty() && t.value == *choice))
+            add(memory.touch(keys, *choice));
+    }
+    if (!changes.empty()) memory.save();
+    return changes;
+}
+
 const Token* Composer::caret_token() const {
     // the token the caret is before or inside
     if (!caret_) return nullptr;
@@ -3222,7 +4159,11 @@ int Composer::width(const Token& t) const {
         return it == wide_.end() ? 1 : it->second;
     }
     if (t.kind == Kind::Partial && config.text("preview") != "zhuyin") return static_cast<int>(t.raw.size());
-    if (t.kind == Kind::Lit) return static_cast<int>(lit_text(t.value, t.raw).size());  // (_ is —— or _)
+    if (t.kind == Kind::Lit) return static_cast<int>(lit_shown(t).size());  // (_ is —— or _)
+    if (is_romaji(t)) {  // (中日混打: as Japanese, render)
+        auto it = wide_.find(t.start);
+        return it == wide_.end() ? static_cast<int>(t.value.size()) : it->second;
+    }
     return static_cast<int>(t.value.size());
 }
 
@@ -3245,7 +4186,10 @@ int Composer::tok_offset(int start) const {
     for (auto& t : tokens) {
         if (t.start >= start) return pos;
         int w = width(t);
-        if (start < t.start + static_cast<int>(t.raw.size())) return pos + std::min(start - t.start, w);
+        if (start < t.start + static_cast<int>(t.raw.size())) {
+            if (is_romaji(t)) return pos + ja_offset(t, start - t.start);  // (中日混打: findings #164)
+            return pos + std::min(start - t.start, w);
+        }
         pos += w;
     }
     return pos;
@@ -3277,6 +4221,18 @@ void Composer::splice(int p, int q, const std::string& text) {
         else if (a >= q) taken[a + d] = {v.first + d, v.second};
     }
     taken_ = std::move(taken);
+    {
+        std::map<int, std::tuple<int, ustr, ustr, std::string>> marks;  // (標點記憶, #83)
+        for (auto& [a, v] : mark_from_) {
+            if (std::get<0>(v) <= p) marks[a] = v;
+            else if (a >= q) {
+                auto w = v;
+                std::get<0>(w) += d;
+                marks[a + d] = w;
+            }
+        }
+        mark_from_ = std::move(marks);
+    }
     std::map<int, std::pair<std::string, ustr>> pending;
     for (auto& [x, v] : pending_)
         if (!(p <= x && x < q)) pending[x < p ? x : x + d] = v;
@@ -3317,6 +4273,11 @@ void Composer::suggest() {
     suggestions.clear();
     sugg_actions_.clear();
     sugg_index = 0;
+    // (中日混打, #36: no English completion after romaji; the Japanese piece at the end gets 純日文's prediction, plan 6)
+    if (ja_ && !tokens.empty() && tokens.back().kind == Kind::En) {
+        if (is_romaji(tokens.back()) && candidates.empty() && !fill_ && !symbol_page && !caret_) ja_suggest(tokens.back());
+        return;
+    }
     // (nor while the symbol keyboard is up - kept open, #49: Tab and → are its own then, nothing to take it with)
     if (!config.flag("completion") || !candidates.empty() || raw.empty() || fill_ || symbol_page) return;
     if (caret_) return;  // (only at the end, like the ASUS IME: in the middle the bar is up)
@@ -3342,7 +4303,15 @@ void Composer::suggest() {
     // addresses (#54: 居然 offered a remembered address whose keys start like the last syllable's - 居's first tone is a
     // space too, which rfind took for one between words)
     int run = static_cast<int>(raw.size());
-    for (auto t = tokens.rbegin(); t != tokens.rend() && t->kind != Kind::Zh; ++t) run = t->start;
+    bool after_zh = false, english = false;
+    for (auto t = tokens.rbegin(); t != tokens.rend(); ++t) {
+        if (t->kind == Kind::Zh) {
+            after_zh = true;
+            break;
+        }
+        run = t->start;
+        english = english || t->kind == Kind::En;
+    }
     std::set<int> starts;
     size_t sp = raw.rfind(' ');
     int after_space = sp == std::string::npos ? 0 : static_cast<int>(sp) + 1;
@@ -3353,6 +4322,9 @@ void Composer::suggest() {
     }
     if (after_space >= run) starts.insert(after_space);
     if (last && (last->kind == Kind::En || last->kind == Kind::Partial) && last->start >= run) starts.insert(last->start);
+    // ...and the English right after Chinese as one word, one the reading split (我accel: acc + ㄍㄠ unfinished, where
+    // only "el" was looked up, #40)
+    if (after_zh && english && after_space <= run) starts.insert(run);
     for (int s : std::set<int>(starts))
         if (s < static_cast<int>(raw.size()) && raw[s] == '/') starts.insert(s + 1);  // a slash command: /con -> /continue
     for (int start : starts) {
@@ -3388,7 +4360,9 @@ void Composer::suggest() {
     if (tail) {
         // English word: complete from the common-word list
         std::string p = lower(text.substr(w0));
-        for (auto& w : english_.by_rank) {
+        auto bucket = english_.complete.find(p.substr(0, 3));
+        static const std::vector<std::string> none;
+        for (auto& w : bucket != english_.complete.end() ? bucket->second : none) {
             if (starts_with(w, p) && w.size() > p.size() + 1) {
                 Action a;
                 a.type = "word";
@@ -3809,9 +4783,114 @@ void Composer::take_name(const Action& action) {
     user.custom_picks.record(action.text);
 }
 
+void Composer::ja_suggest(const Token& t) {
+    // see engine/composer.py _ja_suggest
+    if (!config.flag("ja_predict")) return;
+    ustr kana, pending, spaces;
+    auto path = ja_path(t, kana, pending, spaces);
+    if (!spaces.empty() || path.empty()) return;
+    JaComposer jc(ja_->table, ja_->d, config);
+    jc.set_state(kana, path, ja_pins_of(t, kana));
+    jc.kana_lock = ja_lock_;
+    auto segs = jc.segments();
+    const JaSegment& last = segs.back();
+    for (auto& p : jc.pins)
+        if (p.end > last.begin) return;
+    ustr reading = kana.substr(static_cast<size_t>(last.begin));
+    if (reading.size() < 2) return;
+    const JaNode* before = nullptr;
+    for (auto& n : path)
+        if (n.end <= last.begin) before = &n;
+    int prev_sid = before ? ja_word_sid(ja_->d, ja_->bigram, *before) : (ja_->bigram ? ja_prev_sid(t) : -1);
+    auto preds = ja_predict(ja_->predict, &user.ja_phrases, reading, pending, ja_->table, ja_->d, ja_->bigram, prev_sid);
+    if (preds.empty()) return;
+    suggestions = {jc.shown(preds[0])};
+    Action a;
+    a.type = "japred";
+    a.start = t.start;
+    a.first = last.begin;
+    a.ja_preds = preds;
+    sugg_actions_ = {a};
+}
+
+void Composer::take_ja(const Action& a) {
+    // see engine/composer.py _take_ja
+    const Token* t = nullptr;
+    for (auto& x : tokens)
+        if (x.start == a.start) t = &x;
+    if (!t) return;
+    ustr kana, pending, spaces;
+    auto path = ja_path(*t, kana, pending, spaces);
+    JaComposer jc(ja_->table, ja_->d, config);
+    jc.kana_lock = ja_lock_;
+    const JaPhrase& p = a.ja_preds[0];
+    int b = a.first;
+    if (static_cast<size_t>(b) > kana.size() || p.reading.compare(0, kana.size() - b, kana, b, ustr::npos) != 0) return;
+    auto keys = ja_->table.to_romaji(p.reading.substr(kana.size() - static_cast<size_t>(b)));
+    if (!keys) return;
+    const JaNode* first = nullptr;
+    const JaNode* lastn = nullptr;
+    for (auto& n : path)
+        if (n.begin >= b) {
+            if (!first) first = &n;
+            lastn = &n;
+        }
+    int lid = p.lid >= 0 ? p.lid : (first ? first->lid : ja_->d.unknown_id);
+    int rid = p.rid >= 0 ? p.rid : (lastn ? lastn->rid : ja_->d.unknown_id);
+    raw = raw.substr(0, raw.size() - pending.size()) + to_utf8(*keys);
+    ustr new_kana = kana.substr(0, static_cast<size_t>(b)) + p.reading;
+    std::vector<JaPin> pins;
+    auto it = ja_pins_.find(a.start);
+    if (it != ja_pins_.end()) {
+        const ustr& kept = it->second.first;
+        for (auto& q : it->second.second)
+            if (q.end <= b && kana.substr(0, std::min<size_t>(q.end, kana.size())) ==
+                                  kept.substr(0, std::min<size_t>(q.end, kept.size())))
+                pins.push_back(q);
+    }
+    pins.push_back(JaPin{b, static_cast<int>(new_kana.size()), jc.shown(p), lid, rid});
+    ja_pins_[a.start] = {new_kana, pins};
+    ja_predicted_[a.start] = {b, static_cast<int>(new_kana.size()), a.ja_preds};  // (for ↓ on it, findings #196)
+}
+
+std::vector<CorrectionMemory::Change> Composer::ja_learn(int upto, std::vector<CorrectionMemory::Change>* picked) {
+    // see engine/composer.py _ja_learn
+    std::vector<CorrectionMemory::Change> changes;
+    if (!ja_) return changes;
+    JaUser* user_layer = ja_user();
+    for (auto& t : tokens) {
+        if (t.start >= upto) break;
+        if (!is_romaji(t)) continue;
+        ustr kana, pending, spaces;
+        auto path = ja_path(t, kana, pending, spaces);
+        if (path.empty()) continue;
+        // (選字學習, plan 7: with 預測提示 off too; under a kana lock nothing renewed, findings #225)
+        auto p = user_layer->learn_sent(path, ja_pins_of(t, kana), ja_lock_ == "auto");
+        if (picked) picked->insert(picked->end(), p.begin(), p.end());
+        if (!config.flag("ja_predict")) continue;
+        JaComposer jc(ja_->table, ja_->d, config);
+        jc.set_state(kana, path, ja_pins_of(t, kana));
+        jc.kana_lock = ja_lock_;
+        std::vector<std::pair<ustr, ustr>> items;
+        for (auto& s : jc.segments()) items.emplace_back(kana.substr(s.begin, s.end - s.begin), s.surface);
+        size_t n = items.size();
+        for (size_t i = 0; i + 1 < n; ++i)
+            items.emplace_back(items[i].first + items[i + 1].first, items[i].second + items[i + 1].second);
+        for (auto& [reading, surface] : items)
+            if (ja_phrase_ok(reading, surface)) {
+                auto c = ja_learn_phrase(user.ja_phrases, reading, surface);  // (findings #195)
+                changes.insert(changes.end(), c.begin(), c.end());
+            }
+    }
+    if (!changes.empty()) user.ja_phrases.save();
+    return changes;
+}
+
 void Composer::take_suggestion() {
     const Action action = sugg_actions_[sugg_index];
-    if (action.type == "custom") {
+    if (action.type == "japred") {
+        take_ja(action);
+    } else if (action.type == "custom") {
         take_custom(action);
     } else if (action.type == "name") {
         take_name(action);
@@ -3955,7 +5034,8 @@ void Composer::pin(int start, const std::vector<ustr>& rds, const std::vector<us
 
 bool Composer::open_candidates() {
     if (!open_list()) return false;
-    if (user.simplified) simplified_list();
+    if (user.simplified && !(!cand_actions_.empty() && cand_actions_[0].type == "ja"))
+        simplified_list();  // (not a Japanese 文節's list: its words are Japanese - findings #166)
     return true;
 }
 
@@ -4018,6 +5098,17 @@ static std::map<int, char32_t> chars_of(const std::vector<Segment>& segments);  
 bool Composer::open_list() {
     cand_expanded = false;
     cand_first = 0;
+    if (ja_token()) {  // 中日混打 (#36): a Japanese 文節's candidates
+        std::vector<ustr> labels;
+        std::vector<Action> actions;
+        ja_candidates(labels, actions);
+        if (labels.empty()) return false;
+        candidates = labels;
+        cand_actions_ = actions;
+        cand_index = 0;
+        return true;
+    }
+    if (punct_list()) return true;
     std::vector<ustr> labels;
     std::vector<Action> actions;
     shortcut_candidates(labels, actions);
@@ -4625,7 +5716,7 @@ std::optional<std::pair<int, std::vector<ustr>>> Composer::reads_as_chinese(int 
     auto trial =
         tokenize(raw, table_, &user, english_, forced, after_english_, digits_as_zhuyin_, lit, ch, &fixed, &lexicon_,
                  &breaks_, &exact_, &taken_, bigram_, lm(), sent_ptr(), context_len(), knows_english(), lit_keys(),
-                 config.flag("completion"));
+                 config.flag("completion"), nullptr, ja_);
     std::vector<const Token*> inside;
     for (auto& t : trial)
         if (s <= t.start && t.start < end) inside.push_back(&t);
@@ -4685,6 +5776,22 @@ std::optional<std::pair<std::string, int>> Composer::raw_alternative(int i) cons
     if (all_digit(text) || (ends_with(tok.raw, std::string(" ")) && all_alpha(text)) || !tok.corrected.empty())
         return std::make_pair(text, tok.start);
     return std::nullopt;
+}
+
+void Composer::close_boxes() {
+    // (not by keys: Esc in the spread-out grid only folds it back to the list now, and the replacement bar takes an
+    // Enter as a pick - either way the Enter after it sent nothing and the sentence was dropped, #68; the symbol keyboard
+    // too: its Enter typed a symbol into the text - switched from the taskbar, which closes nothing, /code-review)
+    close_fill();
+    if (symbol_page) {
+        close_symbols();
+        render();
+    }
+    if (repl_index >= 0) {
+        repl_index = -1;
+        leave_bar();
+    }
+    if (!candidates.empty()) close_candidates();
 }
 
 void Composer::close_candidates() {
@@ -5016,9 +6123,11 @@ bool Composer::key_bar(std::optional<char32_t> ch, const std::string& special) {
         repl_index = std::max(repl_index - 1, 0);
     } else if (special == "RIGHT") {
         repl_index = std::min(repl_index + 1, static_cast<int>(replacements.size()) - 1);
-    } else if (special == "ENTER" || (ch && *ch == ' ')) {
+    } else if (special == "ENTER") {
         pick_replacement(repl_index);
         leave_bar();
+    } else if (ch && *ch == ' ') {
+        // (#68: Space picks nothing, the user 2026-11-24)
     } else {
         repl_index = -1;  // anything else leaves the bar
         leave_bar();
@@ -5057,6 +6166,7 @@ void Composer::leave_bar() {
 // ---- symbol keyboard -------------------------------------------------------------------
 
 void Composer::open_symbols() {
+    user.reload_symbols();  // (符號鍵盤自訂, #69: the settings may have saved a new table)
     symbol_page = 0;
     symbol_fresh_ = true;
     symbol_cursor = static_cast<int>(symbols::KEYS.find('1'));
@@ -5069,14 +6179,16 @@ void Composer::close_symbols() {
     suggest();
 }
 
-void Composer::type_symbol(const ustr& sym, bool stay, bool join) {
+void Composer::type_symbol(const ustr& sym, bool stay, bool join, bool hold) {
     // the text typed so far goes out first, then the symbol (快速填入 closes too); the symbol keyboard closes unless stay
     // (符號鍵盤選完不關, #49); join (Ctrl + a mark, the symbol keyboard: #52): with text being typed it joins it instead
     fill_.reset();
+    bool japanese = join && japanese_side();
+    ustr shown = join && !japanese ? remembered(sym) : sym;  // (標點記憶, #83: the symbol keyboard's marks and Ctrl + a mark)
     if (!stay) close_symbols();
     else symbol_fresh_ = false;  // (something went out: no longer new, Space is a space - not 快速填入)
-    if (join && !raw.empty()) {
-        join_symbol(sym);
+    if (join && (!raw.empty() || hold)) {  // (hold: a symbol picked from the keyboard, #82 / Issue #11: kept with nothing typed too)
+        join_symbol(shown, sym, japanese);
         return;
     }
     ustr before;
@@ -5087,12 +6199,16 @@ void Composer::type_symbol(const ustr& sym, bool stay, bool join) {
         if (stay) std::tie(symbol_page, symbol_cursor) = keep;  // (sending clears the input, the keyboard with it)
     }
     context_word_.reset();
+    ja_context_ = -1;
+    ja_lm_context_.clear();
+    ja_sent_ = japanese;  // (a Japanese-side mark: what follows is still that side, findings #189)
     after_english_ = false;
-    sent({sym});  // (its Chinese, if any, is what is right before the caret now: #37)
-    commit = before + sym;
+    sent({shown});  // (its Chinese, if any, is what is right before the caret now: #37)
+    commit = before + shown;
+    touch_mark(sym, shown);  // (sent as remembered: used, #78)
 }
 
-void Composer::join_symbol(const ustr& sym) {
+void Composer::join_symbol(const ustr& sym, const std::optional<ustr>& def, bool japanese) {
     // a symbol into the text being typed, at the caret, as a mark typed there (#52): a NAME_MARK_KEY shown as it - no
     // syllable, so the picks stay; what is before it can still be picked, Enter sends all (engine/composer.py)
     commit.clear();
@@ -5102,6 +6218,8 @@ void Composer::join_symbol(const ustr& sym) {
     keep_picks_around(at, [&] {
         insert_key(std::string(1, NAME_MARK_KEY));
         fixed_[at] = {at + 1, sym};
+        if (japanese) mark_from_[at] = {at + 1, sym, sym, "ja"};  // (the Japanese side: neither holds nor learns, #186)
+        else if (def && *def != sym) mark_from_[at] = {at + 1, *def, sym, "mem"};  // (標點記憶, #83: typed as remembered)
     });
     auto_commit();
 }
@@ -5180,17 +6298,26 @@ bool Composer::key_symbols(std::optional<char32_t> ch, const std::string& specia
     // Enter types the symbol at the arrows' cursor, Space a space (the user 2026-11-17); with 符號鍵盤選完不關 (#49) it
     // stays open, Esc (or ×) closes it and Backspace is the app's (the text being typed first) - engine/composer.py
     bool stay = config.flag("symbols_stay_open");
-    int pages = static_cast<int>(symbols::page_count());
+    // (符號鍵盤自訂, #69: the table saved while the keyboard is up is read at the next key, the page kept in range - at
+    // every key: the engine process serves every program with a composer each over one UserModel, and another one may
+    // have read the new table first, findings #125)
+    user.reload_symbols();
+    symbol_page = std::min(*symbol_page, user.symbols.count() - 1);
+    const symbols::SymbolTable& table = user.symbols;
+    int pages = table.count();
     if (ch && *ch == ' ') {
         type_symbol(config.text("space") == "full" || config.flag("full_width") ? FULL_SPACE : U" ", stay, true);
     } else if (ch) {
-        if (auto i = symbols::key_index(*ch)) type_symbol(symbols::symbol(*symbol_page, *i), stay, true);
+        auto i = symbols::key_index(*ch);
+        ustr sym = i ? table.symbol(*symbol_page, *i) : ustr();
+        if (!sym.empty()) type_symbol(sym, stay, true, true);  // (an empty key types nothing: keyboard and text stay)
     } else if (special == "BACK" && stay) {
         return key_special("BACK");  // (false with nothing typed: the app deletes a character)
     } else if (special == "ESC" || special == "BACK") {
         close_symbols();
     } else if (special == "ENTER") {
-        type_symbol(symbols::symbol(*symbol_page, symbol_cursor), stay, true);
+        ustr sym = table.symbol(*symbol_page, symbol_cursor);
+        if (!sym.empty()) type_symbol(sym, stay, true, true);
     } else if (special == "TAB" || special == "PGDN") {
         symbol_page = (*symbol_page + 1) % pages;
     } else if (special == "STAB" || special == "PGUP") {
@@ -5230,6 +6357,7 @@ std::optional<Composer::FillShown> Composer::fill_shown() const {
 }
 
 void Composer::pick_fill(int i) {
+    LmAction action(lm_action_depth_);
     auto matches = fill_matches();
     if (i < 0 || i >= static_cast<int>(matches.size())) return;
     fill_.reset();
@@ -5238,7 +6366,7 @@ void Composer::pick_fill(int i) {
 
 bool Composer::key_fill(std::optional<char32_t> ch, const std::string& special) {
     // letters and digits narrow it, Backspace takes one back (nothing typed: closes it), up and down move,
-    // Enter sends, Esc closes (see engine/composer.py _key_fill)
+    // Enter sends, Esc goes back to the symbol keyboard it was opened from (#68; see engine/composer.py _key_fill)
     Fill& f = *fill_;
     if (ch && *ch < 0x80 && (is_alpha(static_cast<char>(*ch)) || is_digit(static_cast<char>(*ch)))) {
         f.typed.push_back(static_cast<char>(*ch));
@@ -5256,12 +6384,22 @@ bool Composer::key_fill(std::optional<char32_t> ch, const std::string& special) 
     } else if (special == "ENTER") {
         pick_fill(f.index);
     } else if (special == "ESC") {
+        // (#68: back to the box it was opened from - the symbol keyboard, just opened: Space as its first key)
         close_fill();
+        open_symbols();
     }
     return true;
 }
 
 void Composer::pick(int i, bool from_bar) {
+    if (cand_actions_[i].type == "punct") {  // (#53: a mark from its row - nothing else to do, nothing learned)
+        swap_punct(cand_actions_[i]);
+        return;
+    }
+    if (cand_actions_[i].type == "ja") {  // (中日混打, #36: a Japanese 文節 picked - nothing learned in this plan)
+        pick_ja(cand_actions_[i]);
+        return;
+    }
     settle_soft();
     Action action = cand_actions_[i];
     std::optional<ustr> term;  // 簡體輸出 (#32): what is shown for the phrase picked
@@ -5289,7 +6427,18 @@ void Composer::pick(int i, bool from_bar) {
         bool piece = false;
         for (auto& seg : segments_)
             if (seg.start == s && seg.length == l && seg.phrase == action.text) piece = true;
-        if (there != action.text || written || (term && *term != action.text && !piece)) {
+        // (and what 注音自動校正 read otherwise than typed: the guess picked is kept as picked, #61 -
+        // engine/composer.py _guessed)
+        bool guessed = false;
+        if (table_.autocorrect) {
+            int k = 0;
+            for (auto& t : tokens)
+                if (t.kind == Kind::Zh) {
+                    if (k >= s && k < s + l && !t.corrected.empty()) guessed = true;
+                    ++k;
+                }
+        }
+        if (there != action.text || written || (term && *term != action.text && !piece) || guessed) {
             Overrides kept;  // drop overrides overlapped by the new pick, and what an earlier pick there kept
             for (auto& [sp, v] : overrides_)
                 if ((sp.first + sp.second <= s || sp.first >= s + l) &&
@@ -6130,6 +7279,11 @@ void Composer::do_commit() {
     undo.exact = exact_;
     undo.lm_context = lm_context_;
     undo.lm_units = lm_units_;
+    undo.ja_context = ja_context_;
+    undo.ja_sent = ja_sent_;
+    undo.ja_predicted = ja_predicted_;  // (findings #202)
+    undo.ja_lm_context = ja_lm_context_;
+    undo.ja_pins = ja_pins_;
     for (auto& t : tokens)
         if (t.kind == Kind::Zh) undo.syllables.push_back({t.start, t.raw});
     undo.taken = taken_;
@@ -6137,7 +7291,10 @@ void Composer::do_commit() {
     undo.term_picks = term_picks_;
     user.simp_dropped.clear();  // (what a pick in Traditional mode takes of Simplified mode's memory, #32)
     undo.terms = learn_terms(false);  // (saved with the picks below: one save a commit, #32)
-    if (!undo.terms.empty() && overrides_.empty()) user.save();
+    undo.mark_from = mark_from_;
+    // (#78: what is sent as the memory had it is used - before the picks below learn, so undo puts back in turn)
+    undo.touched = user.touch_phrases(sent_units(static_cast<int>(raw.size())));
+    if ((!undo.terms.empty() || !undo.touched.empty()) && overrides_.empty()) user.save();
     if (!overrides_.empty()) {
         auto old_phrases = user.phrases;
         auto old_used = user.phrase_used;
@@ -6154,6 +7311,11 @@ void Composer::do_commit() {
         user.save();
     }
     const Token* last = tokens.empty() ? nullptr : &tokens.back();
+    if (ja_ && last && last->kind == Kind::En) {
+        ja_finishing_ = true;  // (中日混打: the romaji still pending at the end made kana - kon: こん, #36)
+        render();
+        last = tokens.empty() ? nullptr : &tokens.back();
+    }
     ustr text = composition;
     auto zp = zhuyin_punct(table_);
     if (last && last->kind == Kind::Partial && last->raw.size() == 1 && zp.count(last->raw[0]) &&
@@ -6168,13 +7330,22 @@ void Composer::do_commit() {
     after_english_ = false;
     if (last && last->kind == Kind::Zh && !segments_.empty()) context_word_ = segments_.back().phrase;
     else context_word_.reset();
+    ja_context_ = ja_context_after(last);  // (中日混打, plan 5)
+    ja_sent_ = ends_japanese(last);
+    ja_lm_context_ = ja_lm_after(last);    // (plan 5b)
     {  // (接續前文選字, #37)
         std::vector<ustr> phrases;
         for (auto& seg : segments_) phrases.push_back(seg.phrase);
         ustr units = token_units();
         sent(phrases, &units);
     }
-    undo.corrected = learn_corrections(static_cast<int>(raw.size()));
+    undo.corrected = touch_corrections(static_cast<int>(raw.size()));
+    {
+        auto learned = learn_corrections(static_cast<int>(raw.size()));
+        undo.corrected.insert(undo.corrected.end(), learned.begin(), learned.end());
+    }
+    undo.marks = learn_marks(static_cast<int>(raw.size()));  // (標點記憶, #83)
+    undo.ja_learned = ja_learn(static_cast<int>(raw.size()), &undo.ja_picked);  // (中日混打's phrases and picks)
     undo.dropped = user.simp_dropped;
     clear_input();
     commit = text;
@@ -6476,6 +7647,7 @@ void Composer::autocorrect_choices(const Token* tok, std::vector<ustr>& labels, 
 ustr Composer::undo_commit() {
     // right after text was sent: bring its keys back for another try; returns
     // the text the front end must delete first ("" = nothing to undo)
+    LmAction action(lm_action_depth_);
     if (!raw.empty() || !last_commit_) return U"";
     auto [text, undo] = *last_commit_;
     last_commit_.reset();
@@ -6489,15 +7661,22 @@ ustr Composer::undo_commit() {
     literal_ = undo.literal;
     caps_ = undo.caps;
     fixed_ = undo.fixed;
+    mark_from_ = undo.mark_from;
     overrides_ = undo.overrides;
     digits_as_zhuyin_ = undo.digits_as_zhuyin;
     context_word_ = undo.context_word;
     lm_context_ = undo.lm_context;
     lm_units_ = undo.lm_units;
+    ja_context_ = undo.ja_context;
+    ja_sent_ = undo.ja_sent;
+    ja_predicted_ = undo.ja_predicted;
+    ja_lm_context_ = undo.ja_lm_context;
+    ja_pins_ = undo.ja_pins;
     after_english_ = undo.after_english;
     term_picks_ = undo.term_picks;
-    if (!undo.learned.empty() || !undo.dropped.empty()) {  // picked by mistake: nothing learned or forgotten after all
+    if (!undo.learned.empty() || !undo.dropped.empty() || !undo.touched.empty()) {  // picked by mistake: nothing learned
         user.restore_phrases(undo.learned);
+        user.restore_touched(undo.touched);  // (#78: the renewal before the picks, put back after them)
         user.restore_simplified(undo.dropped);  // (nor taken of Simplified mode's memory, #32)
         user.save();
     }
@@ -6512,6 +7691,9 @@ ustr Composer::undo_commit() {
         user.save();
     }
     if (!undo.corrected.empty()) user.corrections.restore(undo.corrected);  // (校正記憶 the same)
+    if (!undo.marks.empty()) user.punct.restore(undo.marks);  // (標點記憶, #83)
+    if (!undo.ja_learned.empty()) user.ja_phrases.restore(undo.ja_learned);  // (中日混打's phrases, plan 6)
+    if (!undo.ja_picked.empty()) user.ja_picks.restore(undo.ja_picked);     // (...and its picks, plan 7)
     caret_.reset();
     commit.clear();
     refresh(&undo.syllables);  // (the syllables the picks are numbered by)
@@ -6520,7 +7702,7 @@ ustr Composer::undo_commit() {
 }
 
 void Composer::remember(const ustr& text) {
-    if (!config.flag("remember_words")) return;
+    if (!config.flag("remember_words") || ja_) return;  // (中日混打 types no English: nothing learned, #36)
     std::string s = to_utf8(text);
     bool found = false;
     for (auto it = std::sregex_iterator(s.begin(), s.end(), word_to_remember()); it != std::sregex_iterator(); ++it) {
@@ -6557,7 +7739,7 @@ const std::vector<Token>& Composer::tokens_with(const std::set<int>& chinese, co
     // the keys as tokens, with these marks of 注音 / English
     tokens = tokenize(raw, table_, &user, english_, forced, after_english_, digits_as_zhuyin_, literal_, chinese, &fixed_,
                       &lexicon_, &breaks_, &exact_, &taken_, bigram_, lm(), sent_ptr(), context_len(), knows_english(),
-                      lit_keys(), config.flag("completion"), picks_);
+                      lit_keys(), config.flag("completion"), picks_, ja_);
     marks_before_symbols();
     return tokens;
 }
@@ -6630,6 +7812,9 @@ std::optional<std::tuple<ustr, ustr, std::string>> Composer::pin_reading(const T
     if (t.corrected == "tone") {  // (the tone of the pick, not the one the sentence now prefers)
         auto forms = table_.toned_forms(t.raw);
         if (std::find(forms.begin(), forms.end(), r) != forms.end()) return std::make_tuple(r, t.orig, t.corrected);
+    } else if (t.corrected == "adjacent") {  // (#61: si3 picked as 妳's ㄋㄧˇ, not the ㄋㄚˇ of 那是 typed on)
+        auto alts = table_.adjacent_parses(t.raw);
+        if (std::find(alts.begin(), alts.end(), r) != alts.end()) return std::make_tuple(r, t.orig, t.corrected);
     } else if (t.corrected.empty()) {
         auto alts = table_.adjacent_parses(t.raw);
         for (auto& a : table_.nasal_swaps(t.value)) alts.push_back(a);  // (ㄣ/ㄥ too, #38)
@@ -6765,7 +7950,9 @@ void Composer::marks_before_symbols() {
     for (size_t i = 0; i + 1 < tokens.size(); ++i) {
         const Token& t = tokens[i];
         const Token& next = tokens[i + 1];
-        if (t.kind != Kind::Partial || next.kind != Kind::Fix || next.raw != std::string(1, NAME_MARK_KEY)) continue;
+        // (before any fix: a mark a swap left there - findings #108, 我「你好。」 with 「 swapped sent 我『你好.』 - or a pick
+        // from the replacement bar, findings #115: 你，好 with 好 as ㄏㄠˇ sent 你,ㄏㄠˇ)
+        if (t.kind != Kind::Partial || next.kind != Kind::Fix) continue;
         if (!zp) zp = zhuyin_punct(table_);
         auto key = t.raw.size() == 1 ? zp->find(t.raw[0]) : zp->end();
         if (key != zp->end() && chinese_before(i)) tokens[i] = Token{Kind::Lit, t.raw, key->second, t.start};
@@ -6832,7 +8019,11 @@ void Composer::commit_head() {
     overrides_ = std::move(moved);
     replaced_.clear();
     drop_orphans();
+    if (!user.touch_phrases(sent_units(tok_start)).empty()) user.save();  // (#78)
+    touch_corrections(tok_start);
     learn_corrections(tok_start);  // (what is sent of them, while the marks are where they were)
+    learn_marks(tok_start);  // (標點記憶, #83)
+    ja_learn(tok_start);  // (中日混打's phrases, plan 6)
     for (auto* set : {&forced_, &chinese_, &breaks_, &exact_, &literal_, &caps_}) {
         std::set<int> kept;
         for (int x : *set)
@@ -6848,10 +8039,34 @@ void Composer::commit_head() {
         for (auto& [a, v] : taken_)
             if (a >= tok_start) taken[a - tok_start] = {v.first - tok_start, v.second};
         taken_ = std::move(taken);
+        std::map<int, std::tuple<int, ustr, ustr, std::string>> marks;  // (標點記憶, #83)
+        for (auto& [a, v] : mark_from_)
+            if (a >= tok_start) {
+                auto w = v;
+                std::get<0>(w) -= tok_start;
+                marks[a - tok_start] = w;
+            }
+        mark_from_ = std::move(marks);
         std::map<int, std::pair<std::string, ustr>> pending;
         for (auto& [x, v] : pending_)
             if (x >= tok_start) pending[x - tok_start] = v;
         pending_ = std::move(pending);
+        if (ja_) {  // (中日混打, plan 5: what stays starts after the last token sent - its picks still on)
+            const Token* before = nullptr;
+            for (auto& x : tokens)
+                if (x.start < tok_start) before = &x;
+            ja_context_ = ja_context_after(before);
+            ja_sent_ = ends_japanese(before);
+            ja_lm_context_ = ja_lm_after(before);
+        }
+        std::map<int, std::pair<ustr, std::vector<JaPin>>> ja_pins;  // (中日混打's picks move too - findings #165)
+        for (auto& [x, v] : ja_pins_)
+            if (x >= tok_start) ja_pins[x - tok_start] = v;
+        ja_pins_ = std::move(ja_pins);
+        std::map<int, std::tuple<int, int, std::vector<JaPhrase>>> predicted;
+        for (auto& [x, v] : ja_predicted_)
+            if (x >= tok_start) predicted[x - tok_start] = v;
+        ja_predicted_ = std::move(predicted);
     }
     for (auto& seg : segments_)
         if (seg.start + seg.length == b) {
@@ -6881,7 +8096,8 @@ void Composer::commit_head() {
 
 // ---- key entry point -------------------------------------------------------------------
 
-bool Composer::key(std::optional<char32_t> ch, const std::string& special, bool caps) {
+bool Composer::key(std::optional<char32_t> ch, const std::string& special_key, bool caps) {
+    LmAction action(lm_action_depth_);  // (the model's caches keep what this key and the one before used, #59)
     commit.clear();
     last_commit_.reset();
     if (user.reload_custom()) {
@@ -6889,6 +8105,9 @@ bool Composer::key(std::optional<char32_t> ch, const std::string& special, bool 
         refresh();
     }
     if (ch) caps_lock_ = caps;  // (special keys carry no Caps Lock state)
+    // (#86: with a box open Ctrl+Backspace is Backspace)
+    const std::string special = special_key == "CTRL_BACK" && (fill_ || symbol_page || !candidates.empty() || repl_index >= 0)
+                                    ? std::string("BACK") : special_key;
     if (fill_) return key_fill(ch, special);
     if (symbol_page) return key_symbols(ch, special);
     if (!candidates.empty()) return key_candidates(ch, special);
@@ -6907,9 +8126,15 @@ bool Composer::key(std::optional<char32_t> ch, const std::string& special, bool 
         // nothing being typed, and a key that is neither zhuyin nor English ([ ' = ?): out
         // right away, like the ASUS IME (in a sentence it stays, to go with it)
         auto p = PUNCT().find(c);
-        ustr text = lit_text(p != PUNCT().end() ? p->second : ustr(1, *ch), std::string(1, c));
+        ustr base = lit_base(p != PUNCT().end() ? p->second : ustr(1, *ch), std::string(1, c));
+        bool japanese = japanese_side();
+        ustr text = japanese ? base : remembered(base);  // (findings #186)
         commit = config.flag("full_width") && p == PUNCT().end() ? to_full_width(text) : text;
+        touch_mark(base, text);  // (標點記憶 used, #83 / #78)
         context_word_.reset();
+        ja_context_ = -1;
+        ja_sent_ = japanese;  // (findings #189)
+        ja_lm_context_.clear();
         after_english_ = false;
         return true;
     }
@@ -6941,6 +8166,7 @@ bool Composer::key(std::optional<char32_t> ch, const std::string& special, bool 
 }
 
 bool Composer::type_full_punct(char32_t ch) {
+    LmAction action(lm_action_depth_);
     if (ch >= 128) return false;
     char k = static_cast<char>(ch);
     auto a = PUNCT_KEYS().find(k);
@@ -6954,6 +8180,7 @@ bool Composer::type_full_punct(char32_t ch) {
 
 bool Composer::type_literal(char32_t ch) {
     // a key that is always itself, e.g. from the numpad: joins the text being typed
+    LmAction action(lm_action_depth_);
     commit.clear();
     last_commit_.reset();
     if (fill_) return key_fill(ch, "");  // (快速填入: a numpad digit narrows it like any other)
@@ -6975,6 +8202,46 @@ bool Composer::type_literal(char32_t ch) {
     return true;
 }
 
+bool Composer::shows_chinese(const Token& t) const {
+    // a syllable, a romaji piece shown as kana in 中日混打, a joined symbol or literal that is a CJK character or kana -
+    // not a mark (、 。 are no characters), letters, digits (engine/composer.py _shows_chinese)
+    if (t.kind == Kind::Zh || is_romaji(t)) return true;
+    if (t.kind != Kind::Fix && t.kind != Kind::Lit) return false;
+    for (char32_t c : t.value)
+        if ((c >= 0x3041 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)) return true;
+    return false;
+}
+
+void Composer::ctrl_back() {
+    // Ctrl+Backspace (#86, a user's request; the user's boundaries 2026-11-26): the run of tokens before the caret that
+    // show no Chinese - English, digits, marks, spaces, unfinished zhuyin, symbols - goes, back to the Chinese (or the
+    // start); the text after the caret stays. A Chinese character (or kana) right before the caret: as Backspace. The
+    // picks after the cut stay, following their keys (keep_picks_around: no syllable in the run). (engine/composer.py _ctrl_back)
+    int end = caret_ ? *caret_ : static_cast<int>(raw.size());
+    int p = end;
+    std::vector<const Token*> before;
+    for (auto& t : tokens)
+        if (t.start < end) before.push_back(&t);
+    std::sort(before.begin(), before.end(), [](const Token* a, const Token* b) { return a->start > b->start; });
+    for (const Token* t : before) {
+        if (shows_chinese(*t)) break;
+        p = t->start;
+    }
+    if (p == end) {
+        key_special("BACK");
+        return;
+    }
+    bool had_caret = caret_.has_value();
+    auto take = [&] {
+        splice(p, end, "");
+        if (had_caret && p < static_cast<int>(raw.size())) caret_ = p;
+        else caret_.reset();
+    };
+    // (no syllable in the run: the picks after it stay, following their keys - as Backspace on a joined mark; splice
+    // alone dropped them, findings #206)
+    keep_picks_around(p, take);
+}
+
 bool Composer::key_special(const std::string& special) {
     if (raw.empty()) return false;
     if (special == "TAB" || special == "STAB") {
@@ -6989,6 +8256,8 @@ bool Composer::key_special(const std::string& special) {
         do_commit();
     } else if (special == "ESC") {
         clear_input();
+    } else if (special == "CTRL_BACK") {
+        ctrl_back();
     } else if ((special == "BACK" || special == "DEL") && caret_) {
         // in the middle: the key (or Chinese character) before / after the caret
         int at = special == "DEL" ? *caret_ : *caret_ - 1;
@@ -7090,13 +8359,21 @@ bool Composer::key_candidates(std::optional<char32_t> ch, const std::string& spe
     }
     std::string layout = cand_layout(config);
     bool arrow = special == "UP" || special == "DOWN" || special == "LEFT" || special == "RIGHT";
-    if (special == "ESC") close_candidates();
-    else if (special == "ENTER" || (ch && *ch == ' ')) pick(cand_index);
-    else if (cand_expanded) key_grid(special);
+    if (special == "ESC" && cand_expanded) {
+        // (#68: Esc takes back the last box opened - the spread-out list: back to the list as it was)
+        cand_expanded = false;
+        cand_first = 0;
+        cand_index = cand_index_before_grid_;
+    } else if (special == "ESC") close_candidates();
+    else if (special == "ENTER") pick(cand_index);
+    else if (ch && *ch == ' ') {
+        // (#68: Space picks nothing, the user 2026-11-24)
+    } else if (cand_expanded) key_grid(special);
     else if (layout == "grid" && arrow) key_cand_grid(special);
     else if (special == "RIGHT" && count > size && layout == "column") {
         cand_expanded = true;  // (like the Windows 注音; one row keeps → for the next one)
         cand_first = cand_index / size;
+        cand_index_before_grid_ = cand_index;
     } else if (special == "DOWN" || special == "RIGHT") cand_index = std::min(cand_index + 1, count - 1);
     else if (special == "UP" || special == "LEFT") cand_index = std::max(cand_index - 1, 0);
     else if (special == "PGDN") cand_index = std::min(page + size, count - 1);

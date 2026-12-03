@@ -1,7 +1,7 @@
 # End-to-end checks of words of the personal dictionary with a syllable no character has on its own
 # (the second of 掰掰, of 電餅; the first of 餅噹): typed whole they come out, elsewhere the keys are as before
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\phrase_reading_cases.txt -Dictionary cpp\tools\phrase_reading_dictionary.json
-# e2e-args: -Dictionary cpp\tools\phrase_reading_dictionary.json
+#   make e2e E2E=cpp/tools/phrase_reading_cases.txt
+# e2e-args: -Dictionary cpp/tools/phrase_reading_dictionary.json
 19 197{ENTER} => 掰掰
 ep su3gji 19 197{ENTER} => 跟你說掰掰
 19 197au/6wu0 ru04{ENTER} => 掰掰明天見

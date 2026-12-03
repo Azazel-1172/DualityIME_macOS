@@ -1,6 +1,6 @@
 # End-to-end checks with 選字模型 加強 (plus) and 注音自動校正 on (one engine for all lines):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\plus_model_cases.txt -Config cpp\tools\plus_model_config.json
-# e2e-args: -Config cpp\tools\plus_model_config.json
+#   make e2e E2E=cpp/tools/plus_model_cases.txt
+# e2e-args: -Config cpp/tools/plus_model_config.json
 # 寄 is not among the characters of ㄐㄧˋ the search tries; the model finds 寄個郵件 far likelier (#58, the user 2026-11-20),
 # and 注音自動校正 no longer makes it 幾個 (#43)
 ji3ru0320 ru4ek7u.6ru04{ENTER} => 我簡單寄個郵件
@@ -13,3 +13,9 @@ up e9 vu;4g4ru042l354h3h42k7ru,6eji3{ENTER} => 因該項事件導致此次的結
 # without it, code-reviewer 2026-11-21)
 rup wu0 wu0 fu4cp3cl3{ENTER}up e9 1j4au/6x96m06cji4qup31o4d.4xu.6{ENTER} => 今天天氣很好因該不明來源貨品被扣留
 ji3up e9 ul4fm4{ENTER} => 我應該要去
+# 在 and 再 (#24): 能再聰明 (the user 2026-11-25: 在 in 3.3.0, each line typed in an empty box as here); 再去看電影, the sentence
+# around 能再聰明 and 我在家看書 are right in plus in 3.3.0 too (kept: the user's sentences, 在 staying)
+y94fm4d042u04u/3{ENTER} => 再去看電影
+s/6y94hj/ au/6{ENTER} => 能再聰明
+vu j;4dk3u3b;4283y4s/6y94hj/ au/6u 2u03{ENTER} => 希望可以讓打字能再聰明一點
+ji3y94ru8 d04gj {ENTER} => 我在家看書

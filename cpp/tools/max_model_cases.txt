@@ -1,6 +1,6 @@
 # End-to-end checks with 選字模型 最強 (max) and 注音自動校正 on (one engine for all lines):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\max_model_cases.txt -Config cpp\tools\max_model_config.json
-# e2e-args: -Config cpp\tools\max_model_config.json
+#   make e2e E2E=cpp/tools/max_model_cases.txt
+# e2e-args: -Config cpp/tools/max_model_config.json
 # 寄 is not among the characters of ㄐㄧˋ the search tries; the model finds 寄個郵件 far likelier (#58, the user 2026-11-20),
 # and 注音自動校正 no longer makes it 幾個 (#43)
 ji3ru0320 ru4ek7u.6ru04{ENTER} => 我簡單寄個郵件
@@ -13,3 +13,13 @@ up e9 vu;4g4ru042l354h3h42k7ru,6eji3{ENTER} => 因該項事件導致此次的結
 # without it, code-reviewer 2026-11-21)
 rup wu0 wu0 fu4cp3cl3{ENTER}up e9 1j4au/6x96m06cji4qup31o4d.4xu.6{ENTER} => 今天天氣很好因該不明來源貨品被扣留
 ji3up e9 ul4fm4{ENTER} => 我應該要去
+# Long sentences past the buffer's 100 keys: the front is sent part way and the rest read after it, on the engine's threads
+# (#59: the same as 3.3.0, faster)
+rup wu0 vu84j3ji3ap6y94cjo4u4g4wl3xjp4vu84u ru42k7t03qup3ejo cj84284ru8 2. wu6tj xk7cp32ji u.3m/42k7ru04u4{ENTER} => 今天下午我們在會議室討論下一季的產品規劃大家都提出了很多有用的建議
+ji3ap6rm,62u/4y94vu84ek4m,42k72u4u ek7vu/ fu6xu.4rm3104u t;3ej0 m6t/6g4rul wj/ m3cj06ru/41l3cj42k7ej/ d9 ru;3yji4{ENTER} => 我們決定在下個月的第一個星期六舉辦一場關於城市交通與環境保護的公開講座
+# 在 and 再 (#24): 再去看電影 (the user 2026-11-22) and 能再聰明 (the user 2026-11-25) - both 在 in 3.3.0, each line typed in an
+# empty box as here; the sentence around 能再聰明 and 他在學校讀書 are right in 3.3.0 too (kept: the user's sentence, 在 staying)
+y94fm4d042u04u/3{ENTER} => 再去看電影
+s/6y94hj/ au/6{ENTER} => 能再聰明
+vu j;4dk3u3b;4283y4s/6y94hj/ au/6u 2u03{ENTER} => 希望可以讓打字能再聰明一點
+w8 y94vm,6vul42j6gj {ENTER} => 他在學校讀書

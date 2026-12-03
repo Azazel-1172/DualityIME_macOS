@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "script.h"
+#include "symbols.h"
 #include "util.h"
 
 namespace sz {
@@ -121,9 +122,18 @@ private:
 struct English {
     std::unordered_map<std::string, int> rank;
     std::vector<std::string> by_rank;
+    // Tab completion's words by their first 3 letters (#40): by_rank first, then english_complete.txt's - the first
+    // word of a prefix's list starting with what is typed is what a scan of the whole order finds
+    std::unordered_map<std::string, std::vector<std::string>> complete;
     bool contains(const std::string& w) const { return rank.count(w) > 0; }
 };
 English load_english(const std::vector<std::wstring>& paths);
+// data/english_complete.txt (#40): more words completion may offer, most common first (none without the file); only
+// completion uses them - Chinese against English stays with english.txt
+std::vector<std::string> load_completion(const std::wstring& path);
+// {first 3 letters: words}, the everyday list's order first, then extra's words it lacks, each 5 letters at least
+std::unordered_map<std::string, std::vector<std::string>> completion_index(const std::vector<std::string>& everyday,
+                                                                          const std::vector<std::string>& extra);
 
 constexpr int FORGET_DAYS = 20;     // a pick unused this many days counts half as much
 constexpr size_t KEEP_PHRASES = 2000;
@@ -165,7 +175,11 @@ class Json;
 // engine/lexicon.py CorrectionMemory.
 class CorrectionMemory {
 public:
-    CorrectionMemory(std::wstring path, std::function<int()> today);
+    // flat: 標點記憶 (#83, engine/lexicon.py PunctMemory) - punct.json, {"format", "picks", "used"}, read at once
+    // keep: the key strings kept (the most counted, then the most recently used - findings #194)
+    // min_uses: a choice counts once picked this many times (日文選字學習: once - #36 plan 7)
+    CorrectionMemory(std::wstring path, std::function<int()> today, bool flat = false, size_t keep = KEEP_CORRECTIONS,
+                     double min_uses = CORRECTION_MIN_USES);
     void enable(bool on);  // the setting on (or on at start): read the file once
     double count(const std::string& keys, const ustr& choice) const;
     // what these keys do by the user's picks: "" (as typed), a reading, or none (the rules)
@@ -182,10 +196,24 @@ public:
     // (keys, choice, count, day) as it was: for restore (undo)
     using Change = std::tuple<std::string, ustr, std::optional<double>, std::optional<int>>;
     std::vector<Change> record(const std::string& keys, const ustr& choice);
-    void restore(const std::vector<Change>& changes);
+    // used as remembered and sent unchanged (#78): today's day, the count as it stands; under 1 or today already: none
+    std::vector<Change> touch(const std::string& keys, const ustr& choice);
+    void restore(const std::vector<Change>& changes);  // (in reverse: a touch, then a record of the same)
+    // 日文選字學習 (#36 plan 7, engine/lexicon.py JaPickMemory.learn): from now on keys are written choice - the keys'
+    // other choices go - or, already so, used (touch)
+    std::vector<Change> learn_only(const std::string& keys, const ustr& choice);
     void forget();                 // 全部清除 (on or off)
-    void merge(const Json& raw);   // a backup restored (on or off)
+    bool forget_choice(const std::string& keys, const ustr& choice);  // 記憶清單 (#65): one choice, true if there
+    // a backup restored (on or off); last_wins (日文選字學習, findings #210): of each reading one way, the one picked last
+    void merge(const Json& raw, bool last_wins = false);
     size_t size() const;
+    // the key strings with picks (plan 6: the user's phrases starting with what is typed), in key order
+    std::vector<std::string> keys() const {
+        std::vector<std::string> out;
+        for (auto& [k, v] : data_.picks)
+            if (!v.empty()) out.push_back(k);
+        return out;
+    }
     void save();
     bool loaded() const { return loaded_; }
     // never write keys.json again (UserModel::keep_files)
@@ -196,9 +224,12 @@ private:
         std::map<std::string, std::map<ustr, double>> picks;
         std::map<std::string, std::map<ustr, int>> used;
     };
-    static Part parse(const Json& raw);
+    static Part parse(const Json& raw, bool flat);
     void load();
     void prune();
+    bool flat_ = false;
+    size_t keep_ = KEEP_CORRECTIONS;
+    double min_uses_ = CORRECTION_MIN_USES;
     std::wstring path_;
     std::function<int()> today_;
     bool keep_file_ = false;
@@ -247,6 +278,9 @@ public:
     // 快速填入 (#21): (text, shortcut) in the order given, quick_fill.json next to user.json
     std::vector<std::pair<ustr, ustr>> quick_fill;
     bool reload_quick_fill();  // re-read it if it changed (see engine/lexicon.py reload_quick_fill)
+    // 符號鍵盤自訂 (#69): symbols.json next to user.json, read again when it changes (engine/lexicon.py reload_symbols)
+    symbols::SymbolTable symbols;
+    bool reload_symbols();
     double bonus(const ustr& reading_key, const ustr& phrase) const;
     double pick_bonus(const ustr& reading_key, const ustr& phrase) const;  // the part of bonus the picks give
     void learn_phrase(const ustr& reading_key, const ustr& phrase);
@@ -259,9 +293,17 @@ public:
     std::vector<PhraseChange> phrases_changed(const OrderedMap<ustr, OrderedMap<ustr, double>>& old_phrases,
                                               const OrderedMap<ustr, OrderedMap<ustr, int>>& old_used) const;
     void restore_phrases(const std::vector<PhraseChange>& changed);
+    // #78: the syllables sent, (reading, character), none between runs - each run of them that is a remembered phrase
+    // (a character inside a longer word too) used: today's day, its count as it stands; what changed, as above
+    // (each change with whether it was the shared memory's in Simplified mode, for restore_touched - findings #188)
+    using TouchChange = std::pair<PhraseChange, bool>;
+    std::vector<TouchChange> touch_phrases(const std::vector<std::optional<std::pair<ustr, char32_t>>>& units);
+    void restore_touched(const std::vector<TouchChange>& changed);  // ...put back (Simplified mode: the shared too)
     void learn_word(const std::string& word);  // an English word or an e-mail sent (a URL is not remembered)
     void forget_words(int counter);   // 全部清除: every kind of typing memory but the e-mails
     void forget_emails(int counter);  // ...with 一併清除記住的 Email ticked
+    // 記憶清單 (#65): config.json's forget_list - the items above the id last applied (forgot.json) removed, once
+    bool forget_items(const Json& items);
     // a backup restored (counter bumped): merge import-memory.json next to user.json, then remove it
     void import_memory(int counter);
     std::vector<std::string> words_starting(const std::string& prefix, size_t limit = 3) const;
@@ -291,6 +333,9 @@ public:
         keep_files_ = true;
         corrections.keep_file();
         custom_picks.keep_file();
+        punct.keep_file();
+        ja_phrases.keep_file();
+        ja_picks.keep_file();
     }
 
     OrderedMap<ustr, OrderedMap<ustr, double>> phrases;
@@ -302,6 +347,7 @@ public:
     OrderedMap<std::string, int> email_used;
     int forgot = 0;         // last Config forget_words handled
     int forgot_emails = 0;  // last Config forget_emails handled
+    int forgot_applied = -1;  // 記憶清單 (#65): the last forget_list id applied (forgot.json), -1 until read
     int imported = 0;  // last Config import_memory handled (not kept: the file is gone once merged)
     std::unordered_map<ustr, std::vector<ustr>> custom;  // 個人詞庫: reading key -> phrases
     std::vector<ustr> custom_order;                      // ...its reading keys in dictionary.json's order
@@ -314,22 +360,34 @@ public:
     std::map<ustr, std::vector<ustr>> chinese_shortcuts;  // 映射詞彙 both ways: Chinese side as shown -> the other side(s)
     CorrectionMemory corrections;  // 注音自動校正's picks, in a file of their own (read once the setting is on)
     CustomPickMemory custom_picks;  // 自訂詞彙 taken with Tab, in a file of its own (#13)
+    CorrectionMemory punct;  // 標點記憶 (#83), in a file of its own (punct.json)
+    CorrectionMemory ja_phrases;  // 日文's phrases sent (#36 plan 6, ja_phrases.json; engine/lexicon.py JaPhraseMemory)
+    CorrectionMemory ja_picks;    // 日文選字學習 (#36 plan 7, ja_picks.json; engine/lexicon.py JaPickMemory)
+    // 日文自訂詞彙 (#36 plan 7): reading -> word from ja_dictionary.json, read again when the file changed
+    // (engine/lexicon.py UserModel.ja_words)
+    const std::map<ustr, std::vector<ustr>>& ja_words();
 
 private:
+    std::wstring ja_words_path_;
+    long long ja_words_mtime_ = -2;  // (-2 never read, -1 no file)
+    std::map<ustr, std::vector<ustr>> ja_words_;
     double faded(double count, const int* day) const;
     void prune();
     void merge_simplified();  // phrases / phrase_used = shared_* with simp_* laid over them
     void keep_simplified();   // simp_* = where phrases / phrase_used differ from shared_*
     void save_simplified();
     void drop_simplified(const ustr& key, const ustr& phrase);  // a pick in Traditional mode: the latest
+    bool shared_entry(const ustr& key, const ustr& phrase) const;  // Simplified mode: the shared memory's, not its own
     void prune_simplified();
     bool simp_dirty_ = false;  // changed in Traditional mode: saved with user.json
     void import_memory_now(int counter);
-    std::wstring path_, custom_path_, quick_fill_path_, simplified_path_;
+    std::wstring path_, custom_path_, quick_fill_path_, simplified_path_, symbols_path_;
     OrderedMap<ustr, OrderedMap<ustr, double>> simp_phrases_, shared_phrases_;
     OrderedMap<ustr, OrderedMap<ustr, int>> simp_used_, shared_used_;
     int quick_fill_state_ = -1;  // -1 not looked at yet, 0 no file, 1 a file (the first look always reads)
     long long quick_fill_mtime_ = 0;
+    int symbols_state_ = -1;  // (as quick_fill_state_)
+    long long symbols_mtime_ = 0;
     std::function<int()> today_;
     bool keep_files_ = false;
     bool custom_seen_ = false;

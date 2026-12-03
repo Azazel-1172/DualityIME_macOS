@@ -198,7 +198,7 @@ def run(args):
     folder = None if args.folder == "none" else os.path.abspath(args.folder)
     if folder and not os.path.isfile(os.path.join(folder, "user.json")):
         sys.exit(f"no user.json in {folder}")
-    if folder and os.path.normcase(folder) == os.path.normcase(os.path.join(os.environ.get("APPDATA", ""), "DualityIME")):
+    if folder and os.path.normcase(folder) == os.path.normcase(os.path.expanduser("~/Library/Application Support/DualityIME")):
         sys.exit("that is the real memory: copy it to a folder of its own first")
     kinds = args.kinds.split(",")
     if any(k not in KINDS for k in kinds):
