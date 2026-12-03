@@ -55,4 +55,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// the cells text takes in a terminal (Chinese, zhuyin, full-width forms: two)
+int terminal_cells(const std::u16string& text);
+
 }  // namespace sz::mac

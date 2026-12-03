@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 
 #include "app.h"
 #include "frontend.h"
@@ -197,6 +198,14 @@ void open_helper(NSString* name, NSArray<NSString*>* args, bool fresh) {
 struct Bridge : ImeClient {
     __weak DIMEInputController* owner = nil;
     NSDictionary* marked_style = nil;
+    // VS Code's terminal (xterm.js): see xterm_place below
+    std::deque<std::u16string> sent;  // what was sent to this field lately, each time, newest last
+    size_t sent_count = 0;            // all the times something was sent (the one before sent.front(): this less sent.size())
+    size_t focus_at = 0;              // sent_count when the field was chosen last (VS Code's box then shows none of it)
+    bool xterm = false;         // the text being typed is in VS Code's terminal, its place put right
+    double cell = 0;            // a cell's width there, learned from where the text before was typed
+    double start_x = NAN, start_y = 0;  // where the text before started
+    std::u16string after_start;         // sent since then (nothing else typed: then it is learned from)
 
     void set_marked(const std::u16string& text, int cursor) override {
         id client = [owner currentClient];
@@ -209,6 +218,10 @@ struct Bridge : ImeClient {
     void insert(const std::u16string& text) override {
         id client = [owner currentClient];
         dlog(@"  insert [%@]", ns(text));
+        sent.push_back(text);
+        ++sent_count;
+        if (sent.size() > 60) sent.pop_front();
+        after_start += text;
         [client insertText:ns(text) replacementRange:NSMakeRange(NSNotFound, NSNotFound)];
     }
     bool text_before_caret(int count, std::u16string& out) override {
@@ -242,6 +255,88 @@ bool rect_ok(NSRect r) {
     for (double v : {r.origin.x, r.origin.y, r.size.width, r.size.height})
         if (!std::isfinite(v) || std::fabs(v) > 1e6) return false;
     return !(r.origin.x == 0 && r.origin.y == 0) && r.size.height > 0;
+}
+
+// VS Code's terminal (xterm.js) takes the text in a hidden box of its own, put where the terminal's caret is. What was
+// sent from it stays in that box, before what is typed now, and the app tells the places as if that were drawn
+// there too: further right by the part of it the box shows (2026-12-03: 我測試 39 points, 測試看看顯4 72, the hint
+// that far off). The box is as wide as the text last typed is drawn (xterm sizes it so) and scrolls to keep its
+// caret in sight: what it shows of the text before is worked out from what was sent each time, in the box's font
+// (Chromium's default, 13 px monospace) - today's typing worked out again from the log: within about 10 points of
+// where the terminal drew the text, most of the time. Keys going to the app (Backspace, the arrows) move the terminal's caret, not the box's text: the
+// same is taken off. Only when the text before is what this input method sent (in VS Code's editor it is the file's
+// own text, drawn there). The rest of the text is then worked out in the terminal's cells, as in a terminal; a
+// cell's width learned from how far the text moved after something was sent.
+bool vscode_like(NSString* bundle) {
+    static NSSet* apps = [NSSet setWithArray:@[
+        @"com.microsoft.VSCode", @"com.microsoft.VSCodeInsiders", @"com.vscodium", @"com.exafunction.windsurf",
+        @"com.todesktop.230313mxl4v8h"  // (Cursor)
+    ]];
+    return bundle && [apps containsObject:bundle];
+}
+
+double hidden_box_width(const std::u16string& text) {
+    static NSFont* font = [NSFont fontWithName:@"Menlo-Regular" size:13]
+                              ?: [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    return [ns(text) sizeWithAttributes:@{NSFontAttributeName : font}].width;
+}
+
+void xterm_place(id client, Bridge& b, NSRect told, Box& out) {
+    b.xterm = false;
+    if (!vscode_like([client bundleIdentifier]) || told.size.width > 1) return;
+    NSRange marked = [client markedRange];
+    double h = out.height(), cell = b.cell > 0 ? b.cell : h * 0.6;
+    if (marked.location != NSNotFound && marked.location > 0 && marked.location <= 400) {
+        NSAttributedString* a = [client attributedSubstringFromRange:NSMakeRange(0, marked.location)];
+        std::u16string before = a ? u16(a.string) : std::u16string();
+        // the times it was sent that make it up, oldest first (the first maybe in part)
+        struct Part {
+            std::u16string in_box, as_sent;
+            size_t count;  // (which time it was sent: sent_count then)
+        };
+        std::vector<Part> parts;  // oldest first
+        size_t left = before.size(), count = b.sent_count;
+        for (auto it = b.sent.rbegin(); it != b.sent.rend() && left; ++it, --count) {
+            size_t n = std::min(left, it->size());
+            parts.insert(parts.begin(), Part{it->substr(it->size() - n), *it, count});
+            left -= n;
+        }
+        std::u16string joined;
+        for (auto& p : parts) joined += p.in_box;
+        if (before.size() == marked.location && !left && joined == before && before.find(u'\n') == std::u16string::npos) {
+            // of the text before, what the box shows: each time something is sent the box is as wide as it was drawn
+            // (xterm's own box for the text being typed: a cell for a letter, Chinese at the font's size - about
+            // 5/3 of a cell; 2026-12-03 within 10 points), scrolled to keep its caret in sight; when the field was
+            // chosen again (VS Code's window or panel left and back) it shows none of what was before
+            double shown = 0;
+            for (auto& p : parts) {
+                if (p.count <= b.focus_at) continue;
+                double drawn = 0;
+                for (char16_t ch : p.as_sent) {
+                    if (ch >= 0xDC00 && ch <= 0xDFFF) continue;
+                    drawn += terminal_cells(std::u16string(1, ch)) == 2 ? cell * 5 / 3 : cell;
+                }
+                shown = std::min(shown + hidden_box_width(p.in_box), drawn);
+            }
+            out.left -= shown;
+            out.right -= shown;
+            b.xterm = true;
+            dlog(@"  VS Code's terminal: [%@] before the text in its box, %.1f of it shown: that far to the left",
+                 ns(before), shown);
+        }
+    }
+    if (b.xterm && !b.after_start.empty() && std::isfinite(b.start_x) && std::fabs(out.top - b.start_y) < 1) {
+        int n = terminal_cells(b.after_start);
+        double w = n ? (out.left - b.start_x) / n : 0;
+        if (w >= h / 4 && w <= h) {
+            b.cell = w;
+            dlog(@"  VS Code's terminal: a cell %.2f wide", w);
+        }
+    }
+    b.start_x = out.left;
+    b.start_y = out.top;
+    b.after_start.clear();
+    if (b.xterm) out.right = out.left + (b.cell > 0 ? b.cell : h * 0.6);  // (one cell: Panels works the rest out)
 }
 
 // Asked of the app's text field through InputMethodKit. A field that changed or went away meanwhile (its text sent,
@@ -314,6 +409,7 @@ bool guarded(const char* what, F f) {
             NSScreen* top = NSScreen.screens.firstObject;
             double h = top ? NSMaxY(top.frame) : 0;
             out = Box{NSMinX(r), h - NSMaxY(r), NSMaxX(r), h - NSMinY(r)};
+            if (DIMEInputController* me = weak; me && i == 0) xterm_place(c, *me->_bridge, r, out);
             return true;
         });
     };
@@ -337,7 +433,10 @@ bool guarded(const char* what, F f) {
     };
     places.log = [](const std::string& line) { if (dlog_on()) dlog(@"%s", line.c_str()); };
     places.terminal = [weak] {
-        return ask_app("which app it is", [&] { return terminal_app([[weak currentClient] bundleIdentifier]); });
+        return ask_app("which app it is", [&] {
+            DIMEInputController* me = weak;
+            return terminal_app([[weak currentClient] bundleIdentifier]) || (me && me->_bridge->xterm);
+        });
     };
     places.window_level = [weak] {
         int level = 0;
@@ -417,6 +516,10 @@ bool guarded(const char* what, F f) {
     bool took = false;  // (failed: the key goes to the app instead)
     guarded("a key", [&] { took = _fe->key_down(k); });
     dlog(@"  -> %s, english %d", took ? "taken" : "to the app", app().mode.english);
+    if (!took) {  // (the caret may move there: where the text before started is no help any more)
+        _bridge->start_x = NAN;
+        _bridge->after_start.clear();
+    }
     return took;
 }
 
@@ -428,6 +531,8 @@ bool guarded(const char* what, F f) {
         // (chosen just now, not a change of field: 開啟時的模式 applies; macOS may tell either before or after this)
         bool switched_to = app().just_switched || !app().ours_selected;
         dlog(@"activate (%@) switched_to %d english %d", [sender bundleIdentifier], switched_to, app().mode.english);
+        _bridge->focus_at = _bridge->sent_count;
+        _bridge->start_x = NAN;  // (where the text before started: maybe another field's)
         app().just_switched = false;
         app().ours_selected = true;
         if (_fe) _fe->activate(switched_to);

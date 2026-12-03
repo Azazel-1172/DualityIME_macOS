@@ -1085,6 +1085,8 @@ int cells(const std::u16string& text, int upto) {  // terminal cells taken by te
 }
 }  // namespace
 
+int terminal_cells(const std::u16string& text) { return cells(text, static_cast<int>(text.size())); }
+
 struct Panels::Impl {
     Places places;
     Clicks clicks;
