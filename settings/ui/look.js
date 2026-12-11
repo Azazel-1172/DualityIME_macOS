@@ -101,6 +101,15 @@ function lookCard() {
     return box;
   }
 
+  // (#100, the user 2026-11-28: 全部's photo removed or replaced - the windows following it drop the fade, zoom and place
+  // they had for the old one, following 全部 wholly again; a window with a photo of its own keeps its settings. The user
+  // 2026-11-30: a window removed alone goes back to following too - 全部 removed, everyone is at the default and its dot
+  // meant nothing any more; replaced is removed then picked)
+  function dropTweaks() {
+    for (const k of Object.keys(A.windows))
+      if (!(typeof A.windows[k].image === "string" && A.windows[k].image)) delete A.windows[k];
+  }
+
   function photoRows() {
     const look = tab === "all" ? A.all : (A.windows[tab] || {});
     const own = tab === "all" ? !!A.all.image : typeof look.image === "string";
@@ -114,7 +123,11 @@ function lookCard() {
       if (!r) return;
       urls[r.file] = r.url;
       delete sizes[r.file];  // (the same file name, another photo)
-      Object.assign(editing(), { image: r.file, name: r.name || r.file });
+      // (#100, the user 2026-11-28 「換了一張照片，理論上就是先移除後上傳」: a new photo starts from the defaults - fade,
+      // zoom, place - on 全部 and on a window alike; on 全部 the windows following its photo drop theirs)
+      const { fade, zoom, x, y } = LOOK_NEW_PHOTO;
+      Object.assign(editing(), { image: r.file, name: r.name || r.file, fade, zoom, x, y });
+      if (tab === "all") dropTweaks();
       save();
       draw();
     });
@@ -123,15 +136,21 @@ function lookCard() {
     const remove = h("button", { class: "btn", type: "button", disabled: !(own ? look.image : tab !== "all" && A.all.image) }, "移除");
     remove.addEventListener("click", async () => {
       if (own) await api("removeImage", { slot: tab }).catch(() => null);
-      if (tab === "all") Object.assign(A.all, { image: "", name: "" });
-      else Object.assign(editing(), { image: "", name: "" });
+      // (#100, the user 2026-11-28: 移除 empties its photo settings too - back to what a new photo starts from; on 全部 the
+      // windows without a photo of their own drop theirs - removed alone too, the user 2026-11-30 - one with its own stays)
+      const { fade, zoom, x, y } = LOOK_NEW_PHOTO;
+      if (tab === "all") { Object.assign(A.all, { image: "", name: "", fade, zoom, x, y }); dropTweaks(); }
+      else Object.assign(editing(), { image: "", name: "", fade, zoom, x, y });
       save();
       draw();
     });
     const cur = lookOf(tab === "all" ? "" : tab);
+    // (#100, the user 2026-11-30: no photo shown on this tab - 全部 without one, a window removed alone, or following 全部
+    // that has none - its fade and zoom are locked; the photo can't be dragged either, as there is none in the preview)
+    const photo = tab === "all" ? !!A.all.image : typeof look.image === "string" ? !!look.image : !!A.all.image;
     const slider = (label, min, max, field, unit) => {
       const value = h("span", { class: "look-value" }, `${Math.round(cur[field])}${unit}`);
-      const input = h("input", { type: "range", min, max, value: Math.round(cur[field]), "aria-label": label });
+      const input = h("input", { type: "range", min, max, value: Math.round(cur[field]), "aria-label": label, disabled: !photo });
       input.addEventListener("input", () => { editing()[field] = +input.value; value.textContent = `${input.value}${unit}`; drawPreview(); drawTabs(); });
       // (the first change of a window's own: drawn again so 跟隨全部 shows at once; else the slider keeps
       // the focus, its arrow keys fire change on every step)

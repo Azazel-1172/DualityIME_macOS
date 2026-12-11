@@ -214,3 +214,27 @@ class EditingTest(JaComposerBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PunctFollowTest(JaComposerBase):
+    """#112 (the user 2026-11-30: 純日文 too): 、。？！ as , . ? ! while 標點跟著前面的字 is on with 日文後面的標點 half;
+    full as it comes, and with the switch off."""
+
+    def test_half_marks(self):
+        for settings, out in (({}, "私は、"), ({"punct_follow": True}, "私は、"),
+                              ({"punct_follow": True, "punct_after_ja": "half"}, "私は,"),
+                              ({"punct_after_ja": "half"}, "私は、")):
+            c = self.make(**settings)
+            type_keys(c, "watasiha,")
+            self.assertEqual(c.composition, out, settings)
+            type_keys(c, "{ENTER}")
+            self.assertEqual(c.commit, out, settings)
+        c = self.make(punct_follow=True, punct_after_ja="half")
+        type_keys(c, "sounano?")
+        self.assertTrue(c.composition.endswith("?"), c.composition)
+
+    def test_candidates_as_the_text(self):
+        # (findings #396: ↓ listed 。 while the text showed .)
+        c = self.make(punct_follow=True, punct_after_ja="half")
+        type_keys(c, "watasiha.{DOWN}")
+        self.assertTrue(c.candidates and not any("。" in x for x in c.candidates), c.candidates)

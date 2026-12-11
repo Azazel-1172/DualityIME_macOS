@@ -136,18 +136,25 @@ class SyllableTable:
         # syllables only a longer word of 個人詞庫 has (set_custom): syllable -> [(the word's syllables, index)],
         # and the same by each part of such a syllable, for one not finished yet
         self.in_words, self.in_word_parts = {}, {}
+        self.lifted = set()  # (the syllables of one character 個人詞庫 raised to CUSTOM_SYLLABLE: set_custom)
 
     def set_custom(self, readings):
         """The syllables of the user's own words (個人詞庫) are syllables too. readings: its reading
         keys. Only the dictionary said what a syllable is, so a word added under a reading no word
         of it has was typed as English keys still (囉 ㄌㄨㄛ˙ added: xji7 - 2026-11-03 user). They
         count CUSTOM_SYLLABLE, no obscure syllable: the user added them to type them. What the
-        dictionary has keeps its score; what is no zhuyin syllable (two finals, a tone in the
+        dictionary has keeps its score, unless below CUSTOM_SYLLABLE: raised to it (噘 ㄐㄩㄝ -6.66 -> -5.0,
+        #103 findings #290); what is no zhuyin syllable (two finals, a tone in the
         middle) is left out; a word taken out of 個人詞庫 takes its syllables along. Only the reading
         of a word of one character: a syllable only a longer word has (掰掰 ㄅㄞ ㄅㄞ˙) has no
         character of its own, and came up wherever its keys were typed (197 is ㄅㄞ˙: 有197個)."""
         toned, prefixes = self._dictionary
-        more = {key for key in readings if "-" not in key and key not in toned and _well_formed(key)}
+        # (one the dictionary has but scores below CUSTOM_SYLLABLE is raised to it too - an obscure one among them:
+        # 齁 added, ㄏㄡ at -6.58 still typed English c. - #103, the user 2026-11-28 「我剛剛加進自訂詞彙也打不出來」;
+        # findings #287)
+        more = {key for key in readings if "-" not in key and toned.get(key, -99.0) < CUSTOM_SYLLABLE and
+                _well_formed(key)}
+        self.lifted = more  # (custom_only: the syllables 個人詞庫 raised, findings #288)
         if more:
             toned, prefixes = dict(toned), set(prefixes)
             for syl in more:
@@ -205,8 +212,9 @@ class SyllableTable:
         return False
 
     def custom_only(self, reading):
-        """The syllable is one only 個人詞庫 has (set_custom), none of the dictionary."""
-        return reading in self.in_words or (reading in self.toned and reading not in self._dictionary[0])
+        """The syllable is one 個人詞庫 makes (set_custom): none of the dictionary, or one it scores below
+        CUSTOM_SYLLABLE that a word of one character raised (噘 ㄐㄩㄝ added: 注音自動校正 made 噘點 缺點 - findings #288)."""
+        return reading in self.in_words or reading in self.lifted
 
     def reading_to_keys(self, reading):
         return reading_to_keys(reading)

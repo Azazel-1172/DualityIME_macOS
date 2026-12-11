@@ -66,6 +66,18 @@ def to_half_katakana(s):
     return "".join(HALF.get(c, c) for c in to_katakana(s))
 
 
+
+JA_HALF_MARKS = str.maketrans("、。？！", ",.?!")
+
+
+def half_marks(text, config):
+    """#112 (the user 2026-11-30): Japanese text with its marks in the width chosen - 、。？！ as , . ? ! while
+    標點跟著前面的字 is on with 日文後面的標點 half (中日混打 and 純日文 alike; 全形 mode: full)."""
+    if getattr(config, "punct_follow", False) and getattr(config, "punct_after_ja", "full") == "half" and \
+            not getattr(config, "full_width", False):
+        return text.translate(JA_HALF_MARKS)
+    return text
+
 class JaComposer:
     def __init__(self, table, d, config, bigram=None, lm=None, lm_weight=0, predictor=None, phrases=None, user=None):
         self.table, self.d, self.config = table, d, config
@@ -164,7 +176,7 @@ class JaComposer:
     def _render(self):
         self._convert()
         segs = self.segments()
-        text = "".join(s.surface for s in segs)
+        text = half_marks("".join(s.surface for s in segs), self.config)  # (#112)
         at = len(text) if self.caret is None else sum(len(s.surface) for s in segs if s.end <= self.caret)
         self.composition = text[:at] + self.pending + text[at:]
         self.cursor = at + len(self.pending) if not self._empty() else 0
@@ -354,7 +366,7 @@ class JaComposer:
             alts = [(self._shown(ph), ("alt", ph)) for ph in p[2] if self._shown(ph) != seg.surface]
             texts = {t for t, _ in alts}
             pairs = alts + [(t, pin) for t, pin in pairs if t not in texts]
-        self.candidates = [t for t, _ in pairs]
+        self.candidates = [half_marks(t, self.config) for t, _ in pairs]  # (#112 findings #396: as the text shows them)
         self._cand_pins = [p for _, p in pairs]
         self._cand_seg = seg
         self.cand_index = 0
@@ -435,7 +447,7 @@ class JaComposer:
         if self.user is not None:  # (plan 7: the picks sent, and the ones used as remembered renewed)
             self.user.learn_sent(self._path, self.pins, self.kana_lock == "auto")
         # (what is sent is the next conversion's context: its last word; none after a sentence end or kana as typed)
-        last = self._path[-1] if self._path and self.kana_lock == "auto" and out and out[-1] not in "。？！" else None
+        last = self._path[-1] if self._path and self.kana_lock == "auto" and out and out[-1] not in "。？！.?!" else None
         self.context_sid = word_sid(self.d, self.bigram, last)
         self.lm_context = (self.lm_context + ja_units(out))[-LM_CONTEXT:] if last is not None else ""
         lock = self.kana_lock

@@ -22,3 +22,8 @@
 {^F2}ji3arig{TAB}{^F2} => 我ありがとうございました
 # #86: kana counts as Chinese - Ctrl+Backspace takes the mark after it and stops
 {^F2}ji3arigatou,{CBACK}{ENTER}{^F2} => 我ありがとう
+# #97: [ after romaji takes Tab's 」 and the caret stays inside; the ] typed after romaji joins it as 」 and moves past
+# Tab's 」 instead of doubling it (findings #246, #261)
+{^F2}watasi[{TAB}kore]{ENTER}{^F2} => 私「これ」
+# Backspace in the empty pair Tab made after romaji takes only the pair, not the romaji (findings #346)
+{^F2}watasi[{TAB}{BACK}{ENTER}{^F2} => 私

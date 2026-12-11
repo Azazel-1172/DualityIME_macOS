@@ -195,6 +195,8 @@ function isMixed(a) {
     /^(?:[㐀-鿿豈-﫿A-Za-z0-9 ]|(?<=[A-Za-z0-9])['-](?=[A-Za-z0-9]))+$/.test(a);
 }
 const ZHUYIN = /^[ㄅ-ㄯˊˇˋ˙]*[ㄅ-ㄯ][ㄅ-ㄯˊˇˋ˙]*$/;  // 注音文 (ㄅㄨㄚ): no 注音 either
+// Chinese characters with 注音文 after them (好ㄉ, #104 - a design for the user): its 注音 is of its Chinese characters alone
+const HAN_ZHUYIN = /^[㐀-鿿豈-﫿]{1,8}[ㄅ-ㄩ]{1,4}$/;
 function syllables(reading) {
   let n = 0;
   for (const part of reading.replace(/[-ˉ]/g, " ").split(/\s+/).filter(Boolean)) {
@@ -204,17 +206,46 @@ function syllables(reading) {
   }
   return n;
 }
+// the 注音 of a word's Chinese characters: written for the whole word (the user 2026-11-29: its English and 注音文 as they
+// are, AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, ㄏㄠˇㄉ) - those parts taken out where they stand - or for its Chinese characters alone, as before
+// a 注音 syllable's shape (findings #354, as engine/lexicon.py syllable_shape_ok): initial, medial, final at most once
+// each in that order; an initial alone only ㄓ to ㄙ - ㄊㄚㄚ or ㄊ alone is none
+function syllableShapeOk(syl) {
+  const s = syl.replace(/[ˊˇˋ˙]/g, "");
+  const m = s.match(/^([ㄅ-ㄙ]?)([ㄧ-ㄩ]?)([ㄚ-ㄦ]?)$/);
+  return s !== "" && !!m && (m[2] !== "" || m[3] !== "" || /^[ㄓ-ㄙ]$/.test(m[1]));
+}
+function syllableList(reading) {
+  const out = [];
+  for (const part of reading.replace(/[-ˉ]/g, " ").split(/\s+/).filter(Boolean)) {
+    let cur = "";
+    for (const ch of part) { cur += ch; if ("ˊˇˋ˙".includes(ch)) { out.push(cur); cur = ""; } }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+function hanReading(a, b) {
+  // (findings #348: 注音 symbols only, as many syllables as Chinese characters - 他ㄚ written ㄊㄚ - is the characters
+  // alone; each of a syllable's shape, or ㄊㄚㄚ for 他ㄚ is the whole word - findings #354)
+  if (/^[ㄅ-ㄩˊˇˋ˙ˉ\s-]+$/.test(b) && syllables(b) === (a.match(HAN) || []).length &&
+      syllableList(b).every(syllableShapeOk)) return b;
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = a.split(/([㐀-鿿豈-﫿]+)/).filter((x) => x !== "");
+  const re = new RegExp("^\\s*" + parts.map((p) => /[㐀-鿿豈-﫿]/.test(p) ? "(.+?)" : esc(p.trim()) || "\\s*").join("\\s*") + "\\s*$");
+  const m = b.match(re);
+  return m ? m.slice(1).map((x) => x.trim()).join(" ") : b;
+}
 function checkRow(kind, a, b) {
   if (kind === "words") {
     if (ENGLISH.test(a)) return a.length > 32 ? `「${a}」：英文詞彙最多 32 個字元` : "";
     if (ZHUYIN.test(a)) return [...a].length > 8 ? `「${a}」：注音文最多 8 個符號` : "";
-    if (isMixed(a)) {
-      const han = a.match(HAN).length;
-      if (!/^[ㄅ-ㄩˊˇˋ˙ˉ\s-]+$/.test(b)) return `「${a}」：注音欄僅能輸入注音符號與聲調`;
-      if (syllables(b) !== han) return `「${a}」：注音數量須與中文字數相同（共 ${han} 個中文字）`;
+    if (HAN_ZHUYIN.test(a) || isMixed(a)) {
+      const han = a.match(HAN).length, r = hanReading(a, b);
+      if (!/^[ㄅ-ㄩˊˇˋ˙ˉ\s-]+$/.test(r)) return `「${a}」：注音欄請照整個詞寫（中文字寫注音，英文、注音文照原樣），或只寫中文字的注音`;
+      if (syllables(r) !== han) return `「${a}」：中文字的注音數量須與中文字數相同（共 ${han} 個中文字）`;
       return "";
     }
-    if (!CJK.test(a)) return `「${a}」：僅支援中文、英文字母、數字、空白或注音文（英文可包含 - 與 '）`;
+    if (!CJK.test(a)) return `「${a}」：僅支援中文、英文字母、數字、空白或注音文（英文可包含 - 與 '；中文後面可接注音文，如 好ㄉ）`;
     if ([...a].length > 8) return `「${a}」：中文詞彙最多 8 個字`;
     if (!/^[ㄅ-ㄩˊˇˋ˙ˉ\s-]+$/.test(b)) return `「${a}」：注音欄僅能輸入注音符號與聲調`;
     if (syllables(b) !== [...a].length) return `「${a}」：注音數量須與中文字數相同（共 ${[...a].length} 個字）`;
@@ -344,7 +375,7 @@ function pageGeneral() {
     card(
       row("Shift 切換輸入模式", "按一下 Shift 切換至純英文模式，再按一下切回中英混打模式", cfgToggle("shift_toggle", "Shift 切換輸入模式")),
       hotkeyRow(),
-      row("遊戲中 Shift 交給遊戲", "在遊戲裡，Shift 和其他按鍵直接交給遊戲（例如衝刺、技能鍵），不會切換輸入模式；關閉後遊戲和一般程式一樣，可以按 Shift 切換打中文",
+      row("遊戲中 Shift 交給遊戲", "在遊戲裡，Shift 和其他按鍵直接交給遊戲（例如衝刺、技能鍵），不會切換輸入模式",
         cfgToggle("game_keys", "遊戲中 Shift 交給遊戲")))
   ];
 }
@@ -400,15 +431,20 @@ function pageTyping() {
       toast("儲存失敗，請再試一次");
     }
   }, "標點符號字元寬度");
+  // (#112: while 標點跟著前面的字 is on, the marks follow the text before them - this decides the space)
+  const widthRow = row("標點符號字元寬度", "-", width);
+  const widthText = (on) => { widthRow.querySelector(".row-desc").textContent = on ? "「標點跟著前面的字」開啟時，這裡只決定空白的寬度" : ""; };
+  widthText(!!S.config.punct_follow);
   return [
     h("h1", {}, "打字"),
     card(
-      row("標點符號字元寬度", "", width),
+      widthRow,
+      ...punctFollowRows(widthText),
       row("全形英數模式", "英數、標點與空白皆輸出為全形（如 ＡＢＣ１２３）。", cfgToggle("full_width", "全形英數模式")),
       ...scriptRows(),
       row("Ctrl + 標點打全形", "按住 Ctrl 再按標點鍵即輸出全形標點。開啟後，程式中相同組合的快捷鍵在中英混打時會失效", cfgToggle("ctrl_full_punct", "Ctrl + 標點打全形")),
       row("注音自動校正",
-        h("span", {}, "按到旁邊的鍵、注音順序打錯、同一個鍵按兩次、漏打聲調，或 ㄣ／ㄥ、ㄢ／ㄤ 打反（因該→應該）時，看整句自動改成最可能的字。可透過 ↓ 選回原本打的。",
+        h("span", {}, "按到或多按到旁邊的鍵、順序打錯、按兩次、漏打聲調、ㄣㄥ／ㄢㄤ 打反時，看整句改成最可能的字；↓ 可選回原本打的",
           h("span", { class: "row-warn" }, "注意：偶爾會把打對的字或數字也改掉。")),
         cfgToggle("autocorrect", "注音自動校正")),
       ...longSentenceRows(),
@@ -428,6 +464,28 @@ const LM_TIER_NAMES = { light: "輕量", plus: "加強", max: "最強" };
 // 長句選字加強 and, under it, 選字模型, 參考剛送出的字 (#37's 接續前文選字 renamed, #89) and, for 加強／最強, 前文長度
 // (#41) - the model's settings in that order (the user 2026-11-26: the model decides, the other two are what it reads):
 // greyed while 長句選字加強 is off
+// (#112 - GitHub Issue #18, the user 2026-11-30: one switch, then the marks after Chinese and after English each
+// their width - 簡體 and 注音文 count as Chinese, digits as English, the dot inside a number or an address always half; with
+// 日文輸入 on, the marks after Japanese too: 全形 its own 、。)
+function punctFollowRows(onSwitch = () => {}) {
+  const zh = cfgSegments("punct_after_zh", [["full", "全形"], ["half", "半形"]], "中文後面的標點");
+  const en = cfgSegments("punct_after_en", [["half", "半形"], ["full", "全形"]], "英文後面的標點");
+  const ja = cfgSegments("punct_after_ja", [["full", "全形"], ["half", "半形"]], "日文後面的標點");
+  const zhRow = row("中文後面的標點", "簡體與注音文也算中文", zh);
+  const enRow = row("英文後面的標點", "數字也算英文；數字、Email 與網址中間的點一律半形", en);
+  const jaRow = row("日文後面的標點", "全形是日文的標點（、。）", ja);
+  const rows = S.config.ja_enabled ? [zhRow, enRow, jaRow] : [zhRow, enRow];  // (日文: only while 日文輸入 is on)
+  for (const r of rows) r.classList.add("row-sub");
+  const grey = (off) => {
+    for (const r of rows) r.classList.toggle("off", off);
+    for (const box of [zh, en, ja]) for (const b of box.querySelectorAll("button")) b.disabled = off;
+  };
+  const main = toggle(S.config.punct_follow, (v) => { setConfig("punct_follow", v); grey(!v); onSwitch(v); },
+    { label: "標點跟著前面的字" });
+  grey(!S.config.punct_follow);
+  return [row("標點跟著前面的字", "開啟後，中文後面和英文後面的標點可以各自選全形或半形", main), ...rows];
+}
+
 function longSentenceRows() {
   const sub = toggle(S.config.lm_context, (v) => setConfig("lm_context", v),
     { label: "參考剛送出的字", disabled: !S.config.long_sentence });
@@ -544,11 +602,15 @@ function hotkeyRow() {
   return row("系統切換快速鍵設定", "", h("button", { class: "btn", onclick: () => api("openHotkeys") }, "前往 Windows 設定"));
 }
 
-// 已記憶項目's text: 記憶清單's rows (#65), 簡體 apart once Simplified mode has memory of its own (#32)
+// 已記憶項目's text: 記憶清單's rows (#65), 簡體 apart once Simplified mode has memory of its own (#32), 日文 apart while
+// 日文輸入 is on (#101, the user 2026-11-28: 「單獨列出日文」)
 function rememberedText() {
-  return S.rememberedSimplified == null  // (簡體輸出 never used: as before)
-    ? `目前已記住 ${S.remembered} 筆打字習慣、${S.rememberedEmails} 個 Email`
-    : `目前已記住 繁體 ${S.remembered} 筆、簡體 ${S.rememberedSimplified} 筆打字習慣，${S.rememberedEmails} 個 Email`;
+  const simp = S.rememberedSimplified != null, ja = S.config.ja_enabled && S.rememberedJa != null;
+  if (!simp && !ja) return `目前已記住 ${S.remembered} 筆打字習慣、${S.rememberedEmails} 個 Email`;  // (as before)
+  const parts = [`${simp ? "繁體" : "中文"} ${S.remembered} 筆`];
+  if (simp) parts.push(`簡體 ${S.rememberedSimplified} 筆`);
+  if (ja) parts.push(`日文 ${S.rememberedJa} 筆`);
+  return `目前已記住 ${parts.join("、")}打字習慣，${S.rememberedEmails} 個 Email`;
 }
 
 function pageComplete() {
@@ -556,7 +618,8 @@ function pageComplete() {
   return [
     h("h1", {}, "補字與記憶"),
     card(
-      row("Tab 智慧補字", "輸入時於游標後方提示最可能的下一個字", cfgToggle("completion", "Tab 智慧補字")),
+      // (#80, a design: the characters often typed together come first - 照建 then 議)
+      row("Tab 智慧補字", "輸入時於游標後方提示最可能的下一個字，常打的字詞優先", cfgToggle("completion", "Tab 智慧補字")),
       row("自動記憶常用英文與 Email", "自動記憶輸入滿 2 次的英文單字，以及輸入過 1 次的 Email。", cfgToggle("remember_words", "自動記憶常用英文與 Email")),
       row("已記憶項目", remembered, h("button", { class: "btn", onclick: forgetMemory }, "全部清除"))),
     card(memoryPanel(async () => { S = await api("state"); remembered.textContent = rememberedText(); }))
@@ -576,12 +639,18 @@ const memoryDay = (r) => {
 };
 const MEMORY_TABS = [
   ["picks", "選字", ["字詞", "注音", "選過", "最近使用"], (r) => [r.shown, r.reading, memoryCount(r), memoryDay(r)]],
+  // (#98 - the user 2026-11-30 「另開一個分頁」: a spelling learned across words, used only between the same
+  // characters as when it was picked; 開頭／結尾: the text's start or end, or English, a digit or a mark next to it)
+  ["context", "前後文", ["字詞", "前後的字", "注音", "選過", "最近使用"], (r) => [r.shown, r.note, r.reading, memoryCount(r), memoryDay(r)]],
   ["words", "英文字", ["英文字", "打過", "最近使用"], (r) => [r.shown, memoryCount(r), memoryDay(r)]],
   ["emails", "Email", ["Email", "打過", "最近使用"], (r) => [r.shown, memoryCount(r), memoryDay(r)]],
   // (count and last use as the other tabs - the user 2026-11-24; 會打成: the 注音 stored, or the keys themselves)
   ["keys", "按鍵", ["按鍵", "會打成", "說明", "選過", "最近使用"], (r) => [r.shown, r.reading || r.shown, r.note, memoryCount(r), memoryDay(r)]],
   // (#83 標點記憶, the user 2026-11-26: a mark swapped twice is what its key types; only the ones in effect listed)
   ["punct", "標點", ["標點", "會打成", "選過", "最近使用"], (r) => [r.shown, r.reading, memoryCount(r), memoryDay(r)]],
+  // (#80, a design: the Chinese 2-4 characters sent twice or more that Tab suggests now - 照建議: 照 then 建, 議; the words
+  // picked from the list are 選字's rows already)
+  ["tab", "補字", ["片段", "送出過", "最近使用"], (r) => [r.shown, memoryCount(r), memoryDay(r)]],
   // (#36 plan 7: 日文 - 選字學習 and 常打的詞組, while 日文輸入 is on; the data stays when it is off)
   ["ja", "日文", ["字詞", "讀音", "種類", "選過", "最近使用"], (r) => [r.shown, r.reading, r.note, memoryCount(r), memoryDay(r)]],
   ["simplified", "簡體模式", ["字詞", "對應", "種類", "選過", "最近使用"], (r) => [r.shown, r.reading, r.note, memoryCount(r), memoryDay(r)]]
@@ -593,6 +662,8 @@ function memoryPanel(deleted) {
   // as gone). (On the page itself, below 已記憶項目: the user 2026-11-24 "我不喜歡要點開才能看 直接列在下面就好")
   let data = { picks: [], words: [], emails: [], keys: [], simplified: null };
   data.punct = [];  // (#83 標點記憶)
+  data.tab = [];  // (#80, a design)
+  data.context = [];  // (#98)
   data.ja = [];  // (#36 plan 7)
   let tab = "picks";
   const id = (r) => r.kind + "\u0000" + r.key + "\u0000" + r.value;
@@ -895,12 +966,26 @@ function skCharacters(s) {
 const nameWidth = (parts) => parts.reduce((w, g) => w + (/^[\x20-\x7E]$/.test(g) ? 1 : 2), 0);
 const graphemes = (s) => skCharacters(s).length;
 
+let skResize = null;  // (the 符號鍵盤自訂 board's one ResizeObserver: the page built again lets the old go - findings #280)
+
 function symbolsEditor() {
   let cats = SK_DEFAULT.map((c) => ({ ...c, keys: [...c.keys] }));
   let cur = 0, sel = -1, dragKey = -1, dragCat = -1, selOrig = "";
   const tabs = h("div", { class: "sk-tabs", role: "tablist", "aria-label": "符號鍵盤類別" });
   const bar = h("div", { class: "sk-bar" });
   const board = h("div", { class: "sk-board" });
+  // (#90, the user 2026-11-27 「我希望預設不要任何一個頁面會有這個問題」: a board narrower than the keyboard shows it
+  // smaller, no scroll bar - at the window's smallest size too)
+  const fitBoard = () => {
+    const inner = board.firstChild;
+    if (!inner) return;
+    inner.style.zoom = "";
+    const room = board.clientWidth - 24, need = inner.offsetWidth;  // (24: the board's padding)
+    if (room > 0 && need > room) inner.style.zoom = String(room / need);
+  };
+  if (skResize) skResize.disconnect();
+  skResize = new ResizeObserver(fitBoard);
+  skResize.observe(board);
   const edit = h("div", { class: "sk-edit" });
   const shown = () => cats.filter((c) => !c.hidden).length;
   // (settings.exe writes symbols.json, the IME reads it at its next key; a table it refuses: its message, the file
@@ -986,7 +1071,7 @@ function symbolsEditor() {
             cats.splice(cur, 1); cur = Math.max(0, cur - 1); sel = -1; save(); draw();
           } }, "刪除這個類別"));
     let k = 0;
-    board.replaceChildren(...SK_ROWS.map((row, r) => h("div", { class: "sk-row", style: `padding-left:${SK_OFFSETS[r] * 52}px` },
+    const inner = h("div", { class: "sk-inner" }, ...SK_ROWS.map((row, r) => h("div", { class: "sk-row", style: `padding-left:${SK_OFFSETS[r] * 52}px` },
       ...[...row].map((keyName) => {
         const idx = k++;
         const sym = c.keys[idx];
@@ -1011,6 +1096,8 @@ function symbolsEditor() {
         key.addEventListener("dragend", () => { dragKey = -1; });
         return key;
       }))));
+    board.replaceChildren(inner);
+    fitBoard();
     if (sel < 0) {
       edit.replaceChildren(h("span", { class: "row-desc" }, "點一下鍵可以改符號；把一個鍵拖到另一個鍵上可以對調。"));
     } else {
@@ -1093,7 +1180,7 @@ const TOPICS = [
     ["參考剛送出的字", "選字時也看剛送出、游標還緊接在後面的字，接著打的句子選得更準；最多看幾個字照前文長度。"]],
    ["typing", "長句選字加強"]],
   ["注音自動校正", "按錯鍵、漏打聲調也能打對", [
-    ["自動改正", "開啟後（預設關閉），按到旁邊的鍵、漏打聲調、注音順序打錯、同一個鍵按兩次、ㄣ／ㄥ 或 ㄢ／ㄤ 打反，都會改成整句最通順的字（例如 si3cl3 是「你好」）。英文和個人詞庫的詞不會被改。"],
+    ["自動改正", "開啟後（預設關閉），按到旁邊的鍵、連旁邊的鍵一起按到、漏打聲調、注音順序打錯、同一個鍵按兩次、ㄣ／ㄥ 或 ㄢ／ㄤ 打反，都會改成整句最通順的字（例如 si3cl3、su3xcl3 都是「你好」）。英文和個人詞庫的詞不會被改。"],
     ["改錯時", "在那個字按 ↓，裡面有您原本打的音的字；同樣的按鍵改回原樣 2 次，以後就照您打的讀。"]],
    ["typing", "注音自動校正"]],
   ["注音順序不限", "聲韻母順序打反也能正確辨識", [
@@ -1157,7 +1244,7 @@ const FAQ = [
   ["想打數字「94」，卻變成中文字「愛」？", "有打聲調的數字會被當成注音。此時只需在該字上按 ↑，從上方替換列選擇原本的數字即可；或者直接使用鍵盤右側的數字鍵盤，輸出就一定會是數字。"],
   ["想打英文縮寫（如 pm、dj），卻被拼成中文？", "拼得成注音的小寫英文會被當成注音。可以用大寫打（PM），或按 Shift 切到純英文模式；已經變成中文的，在那個字前面按 ↑，從替換列選回原本的英文字母，選過的下次會記住。"],
   ["打字變慢、按鍵有延遲怎麼辦？", "選字模型越強，每按一鍵也越慢，較舊或省電的電腦較明顯。請到「打字」頁把「選字模型」改成「加強」或「輕量」；仍覺得慢，可以關閉「長句選字加強」。", ["typing", "選字模型"]],
-  ["注音打錯（按到旁邊的鍵、漏打聲調）能自動改正嗎？", "可以。到「打字」頁開啟「注音自動校正」（預設關閉），按到旁邊的鍵、漏打聲調、注音順序打錯、同一個鍵按兩次、ㄣ／ㄥ 或 ㄢ／ㄤ 打反，都會改成整句最通順的字。英文和個人詞庫的詞不會被改；改錯了在那個字按 ↓ 選回原本的音，同樣的按鍵改回 2 次後就照您打的讀。", ["typing", "注音自動校正"]],
+  ["注音打錯（按到旁邊的鍵、漏打聲調）能自動改正嗎？", "可以。到「打字」頁開啟「注音自動校正」（預設關閉），按到旁邊的鍵、連旁邊的鍵一起按到、漏打聲調、注音順序打錯、同一個鍵按兩次、ㄣ／ㄥ 或 ㄢ／ㄤ 打反，都會改成整句最通順的字。英文和個人詞庫的詞不會被改；改錯了在那個字按 ↓ 選回原本的音，同樣的按鍵改回 2 次後就照您打的讀。", ["typing", "注音自動校正"]],
   ["前面剛打的句子，會影響接下來的選字嗎？", "會。輸入法本來就會參考剛送出的最後一個詞；「參考剛送出的字」開啟時，還會參考剛送出、游標還緊接在後面的更多字，接著打的句子選得更準。不需要的話可以在「打字」頁關閉「參考剛送出的字」。", ["typing", "參考剛送出的字"]],
   ["人名、專有名詞老是選錯？", "請到「個人詞庫」頁的「自訂詞彙」加入這個詞，打字時就會優先出現。注音可以按「自動填入注音」帶入，破音字再自己修改。", ["dict", "自訂詞彙"]],
   ["選錯的字或打錯的英文一直被記住、一直出現？", "選錯的字：在那個字按 ↓ 選對的字，系統會改記您選的。要刪掉某一筆記住的選字、英文字或 Email，請到「補字與記憶」頁的「記憶清單」搜尋、勾選後按「刪除」，下一個按鍵起就不再出現。很久沒用的紀錄會慢慢淡掉；要清掉所有打字記憶，按同一頁的「全部清除」（個人詞庫與設定會保留；記住的 Email 預設留著，勾選才一起清除）。", ["complete", "記憶清單"]],
@@ -1428,7 +1515,7 @@ function pageJapanese() {
       // (one key between Chinese and Japanese, Shift as in Chinese: 中日混打 <-> 純日文 - the user 2026-11-25, after the
       // two direct keys of 2026-11-24; one key each for 平／片／自動, a hint by the caret that fades, as 繁／簡)
       card(
-        row("中文／日文切換", "按一下在中文和日文之間切換，回到那邊上次的模式。在日文時，Shift 在中日混打和純日文之間切換，就像中文的中英混打和純英文。開啟後，程式中相同組合的快捷鍵會失效。",
+        row("中文／日文切換", "切換中文和日文（回到上次的模式）；日文時 Shift 切換中日混打與純日文。程式中相同的快捷鍵會失效",
           keyBoxFor("ja_switch_key", "中文／日文切換的組合鍵"))),
       h("h2", {}, "平假名與片假名"),
       card(

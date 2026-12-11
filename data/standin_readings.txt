@@ -1,0 +1,38 @@
+# A character's reading that stands in for another character (#106; tools/build_standins.py from the dictionary
+# below: a reading not the character's first, defined only as 同「X」/通「X」 or with X's first sense).
+# Source: 中華民國教育部（Ministry of Education, R.O.C.）。《重編國語辭典修訂本》（版本編號：2015_20260929）網址：http://dict.revised.moe.edu.tw/
+# CC BY-ND 3.0 TW - its usage note in full: LICENSE-MOE-dict.txt
+# character<TAB>reading<TAB>the character it stands in for
+拍	ㄆㄚ	㕷啪
+茆	ㄇㄠˊ	茅
+佚	ㄉㄧㄝˊ	迭
+佃	ㄊㄧㄢˊ	畋
+那	ㄋㄚˇ	哪
+來	ㄌㄞˋ	勑
+楞	ㄌㄥˋ	愣
+杠	ㄍㄤˋ	槓
+共	ㄍㄨㄥ	龔
+桔	ㄐㄩˊ	橘
+蹻	ㄐㄩㄝˊ	屩
+濕	ㄒㄧˊ	隰
+樣	ㄒㄧㄤˋ	橡
+碪	ㄓㄣ	砧
+敶	ㄓㄣˋ	陣
+岔	ㄔㄚˊ	碴
+嶄	ㄔㄢˊ	巉
+蟺	ㄔㄢˊ	蟬
+囪	ㄔㄨㄤ	窗
+虫	ㄔㄨㄥˊ	蟲
+鱣	ㄕㄢˋ	鱔
+藷	ㄕㄨˇ	薯
+翛	ㄕㄨˋ	倏
+仔	ㄗˇ	籽
+訾	ㄗˇ	訿
+跐	ㄘㄞˇ	跴
+趨	ㄘㄨˋ	促
+三	ㄙㄚ	仨
+參	ㄙㄢ	三
+艾	ㄧˋ	乂
+御	ㄧㄚˋ	迓
+腌	ㄧㄢ	醃
+莞	ㄨㄢ	豌

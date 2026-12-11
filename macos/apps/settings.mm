@@ -19,9 +19,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "anim_image.h"
 #include "userdata.h"
 
 using namespace dime;
@@ -150,6 +153,14 @@ NSMutableArray* saved_quick_fill() {
 
 NSArray* read_quick_fill() { return saved_quick_fill() ?: quick_fill_samples(); }
 
+// the window's content size it was left at (#90, Settings.cs RememberedSize), else 1160x760; not a sane size: the latter
+NSSize remembered_size() {
+    NSInteger w = [NSUserDefaults.standardUserDefaults integerForKey:@"SettingsWidth"];
+    NSInteger h = [NSUserDefaults.standardUserDefaults integerForKey:@"SettingsHeight"];
+    if (w >= 200 && h >= 200 && w <= 10000 && h <= 10000) return NSMakeSize(w, h);
+    return NSMakeSize(1160, 760);
+}
+
 // ---- 自訂外觀 (#22): the photos, appearance/<slot>.jpg|png next to config.json -------------------------------------
 
 NSArray* image_slots() { return @[ @"all", @"cand", @"tip", @"mode", @"notice", @"fill", @"keyboard", @"bar" ]; }
@@ -163,15 +174,17 @@ bool image_name(NSString* name) {  // <slot>.jpg, .png or .gif, no path in it (a
     return [image_exts() containsObject:ext] && [image_slots() containsObject:name.stringByDeletingPathExtension];
 }
 
-// 動圖 (#56): what an animation copied in may be - its file, its frames, its long side, and its frames composited
-// together (what the input method keeps of it: panels.mm MAX_ANIM_BYTES; past that it would show a still)
-NSString* animation_problem(unsigned long long file_bytes, double w, double h, size_t frames) {
-    const unsigned long long max_file = 20ull << 20, max_bytes = 64ull << 20;
-    if (file_bytes > max_file || frames > 300 || std::max(w, h) > 1200 ||
-        static_cast<unsigned long long>(w) * static_cast<unsigned long long>(h) * 4 * frames > max_bytes)
-        return @"動圖太大，請換一張檔案較小、張數較少的";
-    return nil;
-}
+// 動圖 (#56): what an animation may be - its frames, its long side, and its frames composited together (what the input
+// method keeps of it: panels.mm MAX_ANIM_BYTES; past that it would show a still). No file size: a GIF or APNG within
+// these is copied as it is, whatever its size; one with a longer side, and an animated WebP, is shrunk to the long side
+// and written as an APNG (#118, Settings.cs ImportAnimation). macOS's own: an animation whose frames together are past
+// MAX_ANIM_BYTES even at that side is made smaller still, not refused (the user 2026-12-04 kept a WebP of 97 frames
+// 480 x 480 that way) - down to 160 on its long side
+constexpr unsigned long long kMaxAnimBytes = 64ull << 20, kMaxAnimFile = 64ull << 20;  // (the IME: anim_image.mm MAX_FILE)
+constexpr size_t kMaxAnimFrames = 300;
+constexpr double kMaxAnimSide = 1200, kMinAnimSide = 160;
+NSString* const kAnimTooBig = @"動圖太大，請換一張張數較少或畫面較小的";
+NSString* const kNotAnImage = @"請選擇 JPG、PNG、GIF 或 WebP 圖片";
 
 // the photo written as <slot><ext>, the slot's files of the other kinds removed
 NSString* store_image(NSString* slot, NSString* ext, NSData* bytes) {
@@ -185,9 +198,151 @@ NSString* store_image(NSString* slot, NSString* ext, NSData* bytes) {
     return name;
 }
 
+// ---- 動圖 (#118): WebP, and animations shrunk into an APNG ---------------------------------------------------------
+
+// an animation read frame by frame: each frame the whole picture composited (+1, the caller releases it) with its
+// delay in ms; loops: how many times it plays, 0 for ever (an APNG's num_plays)
+struct Anim {
+    double w = 0, h = 0;
+    size_t count = 0;
+    int loops = 0;
+    std::function<CGImageRef(size_t)> frame;
+    std::function<int(size_t)> delay_ms;
+};
+
+// a GIF's or APNG's frames by the input method's own reader (anim_image.mm: the frames it shows - ImageIO composites a
+// GIF's see-through patch and an APNG's default image otherwise, 2026-12-11); false: no animation it reads
+bool read_gif_or_apng(NSString* source, Anim& a, std::shared_ptr<sz::AnimImage>& keep) {
+    keep = std::make_shared<sz::AnimImage>();
+    // (all its frames at their own size at once: 1 GB at most - more is refused as too big; the path as the engine's
+    // files take it, wchar_t UTF-32)
+    NSData* path = [source dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+    std::wstring wide(static_cast<const wchar_t*>(path.bytes), path.length / sizeof(wchar_t));
+    if (!sz::load_anim(wide, *keep, 1ull << 30)) return false;
+    std::shared_ptr<sz::AnimImage> im = keep;
+    a.w = im->w;
+    a.h = im->h;
+    a.count = im->frames.size();
+    a.loops = im->loops;
+    a.frame = [im](size_t i) -> CGImageRef {
+        auto& px = im->frames[i];  // (32-bit premultiplied BGRA)
+        CGDataProviderRef data = CGDataProviderCreateWithData(nullptr, px.data(), px.size(), nullptr);
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef img = CGImageCreate(static_cast<size_t>(im->w), static_cast<size_t>(im->h), 8, 32, static_cast<size_t>(im->w) * 4,
+                                       rgb, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, data, nullptr,
+                                       false, kCGRenderingIntentDefault);
+        CGColorSpaceRelease(rgb);
+        CGDataProviderRelease(data);
+        return img;
+    };
+    a.delay_ms = [im](size_t i) { return im->delays_ms[i]; };
+    return a.count > 1;
+}
+
+// an animated WebP by ImageIO (its frames composited whole, as Pillow has them - 2026-12-04), its delays and plays
+void read_webp(CGImageSourceRef src, Anim& a) {
+    NSDictionary* first = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+    NSDictionary* file = CFBridgingRelease(CGImageSourceCopyProperties(src, nullptr));
+    a.w = [first[(__bridge NSString*)kCGImagePropertyPixelWidth] doubleValue];
+    a.h = [first[(__bridge NSString*)kCGImagePropertyPixelHeight] doubleValue];
+    a.count = CGImageSourceGetCount(src);
+    a.loops = [file[(__bridge NSString*)kCGImagePropertyWebPDictionary][(__bridge NSString*)kCGImagePropertyWebPLoopCount] intValue];
+    CFRetain(src);
+    std::shared_ptr<const void> hold(src, [](const void* p) { CFRelease(p); });
+    double side = std::max(a.w, a.h);
+    a.frame = [src, hold, side](size_t i) {
+        NSDictionary* o = @{
+            (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize : @(side),
+        };
+        return CGImageSourceCreateThumbnailAtIndex(src, i, (__bridge CFDictionaryRef)o);
+    };
+    a.delay_ms = [src, hold](size_t i) {
+        NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, i, nullptr));
+        NSDictionary* webp = props[(__bridge NSString*)kCGImagePropertyWebPDictionary];
+        NSNumber* d = webp[(__bridge NSString*)kCGImagePropertyWebPUnclampedDelayTime] ?: webp[(__bridge NSString*)kCGImagePropertyWebPDelayTime];
+        return d ? static_cast<int>(std::lround(d.doubleValue * 1000)) : 100;
+    };
+}
+
+// the frames as an APNG of w x h (each the whole picture: scaled as stills are when smaller), their delays and plays;
+// nil: a frame could not be read
+NSData* apng_of(const Anim& a, size_t w, size_t h) {
+    NSMutableData* bytes = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)bytes,
+                                                                (__bridge CFStringRef)UTTypePNG.identifier, a.count, nullptr);
+    CGImageDestinationSetProperties(dst, (__bridge CFDictionaryRef) @{
+        (__bridge NSString*)kCGImagePropertyPNGDictionary : @{(__bridge NSString*)kCGImagePropertyAPNGLoopCount : @(std::max(0, a.loops))}
+    });
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    bool ok = true;
+    for (size_t i = 0; i < a.count && ok; ++i) {
+        CGImageRef img = a.frame(i);
+        if (!(ok = img != nullptr)) break;
+        if (CGImageGetWidth(img) != w || CGImageGetHeight(img) != h) {
+            CGContextRef c = CGBitmapContextCreate(nullptr, w, h, 8, 0, rgb, kCGImageAlphaPremultipliedLast);
+            CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
+            CGContextDrawImage(c, CGRectMake(0, 0, w, h), img);
+            CGImageRelease(img);
+            img = CGBitmapContextCreateImage(c);
+            CGContextRelease(c);
+        }
+        CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef) @{
+            (__bridge NSString*)kCGImagePropertyPNGDictionary : @{(__bridge NSString*)kCGImagePropertyAPNGDelayTime : @(a.delay_ms(i) / 1000.0)}
+        });
+        CGImageRelease(img);
+    }
+    CGColorSpaceRelease(rgb);
+    ok = ok && CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return ok ? bytes : nil;
+}
+
+// an animation shrunk to the long side 1200 when longer (and further while its frames together are past what the IME
+// keeps, or its file past what it reads), written as an APNG <slot>.png
+NSString* store_animation(NSString* slot, const Anim& a, NSError** error) {
+    if (a.count > kMaxAnimFrames || a.w < 1 || a.h < 1) {
+        *error = failure(kAnimTooBig);
+        return nil;
+    }
+    double long_side = std::max(a.w, a.h);
+    double side = std::min({long_side, kMaxAnimSide,
+                            std::floor(long_side * 0.99 * std::sqrt(kMaxAnimBytes / (a.w * a.h * 4 * a.count)))});
+    for (;; side = std::floor(side * 0.8)) {
+        if (side < std::min(kMinAnimSide, long_side)) {
+            *error = failure(kAnimTooBig);
+            return nil;
+        }
+        size_t w = static_cast<size_t>(std::max(1.0, std::floor(a.w * side / long_side)));
+        size_t h = static_cast<size_t>(std::max(1.0, std::floor(a.h * side / long_side)));
+        NSData* bytes = apng_of(a, w, h);
+        if (!bytes) {
+            *error = failure(kNotAnImage);
+            return nil;
+        }
+        if (bytes.length <= kMaxAnimFile) return store_image(slot, @".png", bytes);
+    }
+}
+
+// a GIF or APNG copied as it is within the limits (re-encoding would gain nothing), else shrunk into an APNG
+NSString* import_animation(NSString* source, NSString* slot, NSString* ext, NSError** error) {
+    Anim a;
+    std::shared_ptr<sz::AnimImage> keep;
+    if (!read_gif_or_apng(source, a, keep)) {
+        *error = failure(a.count > kMaxAnimFrames ? kAnimTooBig : kNotAnImage);
+        return nil;
+    }
+    NSData* bytes = [NSData dataWithContentsOfFile:source];
+    if (a.count <= kMaxAnimFrames && std::max(a.w, a.h) <= kMaxAnimSide && bytes.length <= kMaxAnimFile &&
+        a.w * a.h * 4 * a.count <= kMaxAnimBytes)
+        return store_image(slot, ext, bytes);
+    return store_animation(slot, a, error);
+}
+
 // copies a JPG or PNG in as <slot>.jpg|png (the slot's other files go), turned upright (a phone's EXIF orientation:
 // the input method does not read it) and the long side 1200 at most; an animated GIF or APNG as it is (#56:
-// <slot>.gif, an APNG <slot>.png), within the limits above; a GIF of one frame as a PNG
+// <slot>.gif, an APNG <slot>.png) within the limits above, else shrunk into an APNG (#118); a GIF of one frame as a
+// PNG; a WebP (#118) a PNG, an animated one an APNG
 NSString* import_image(NSString* source, NSString* slot, NSError** error) {
     if (![image_slots() containsObject:slot]) {
         *error = failure([@"unknown slot " stringByAppendingString:slot]);
@@ -196,24 +351,23 @@ NSString* import_image(NSString* source, NSString* slot, NSError** error) {
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:source], nullptr);
     NSString* type = src ? (__bridge NSString*)CGImageSourceGetType(src) : nil;
     bool jpeg = [type isEqualToString:UTTypeJPEG.identifier], png = [type isEqualToString:UTTypePNG.identifier];
-    bool gif = [type isEqualToString:UTTypeGIF.identifier];
-    if (src && (gif || png) && CGImageSourceGetCount(src) > 1) {  // (an animation: ImageIO counts an APNG's frames too)
-        NSData* bytes = [NSData dataWithContentsOfFile:source];
-        NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
-        double w = [props[(__bridge NSString*)kCGImagePropertyPixelWidth] doubleValue];
-        double h = [props[(__bridge NSString*)kCGImagePropertyPixelHeight] doubleValue];
-        size_t frames = CGImageSourceGetCount(src);
-        CFRelease(src);
-        if (NSString* problem = animation_problem(bytes.length, w, h, frames)) {
-            *error = failure(problem);
-            return nil;
+    bool gif = [type isEqualToString:UTTypeGIF.identifier], webp = [type isEqualToString:UTTypeWebP.identifier];
+    if (src && (gif || png || webp) && CGImageSourceGetCount(src) > 1) {  // (an animation: ImageIO counts an APNG's frames too)
+        NSString* file = nil;
+        if (webp) {
+            Anim a;
+            read_webp(src, a);
+            file = store_animation(slot, a, error);
+        } else {
+            file = import_animation(source, slot, gif ? @".gif" : @".png", error);
         }
-        return store_image(slot, gif ? @".gif" : @".png", bytes);
+        CFRelease(src);
+        return file;
     }
-    if (gif) png = true;  // (one frame: a still, as the others - written as a PNG)
+    if (gif || webp) png = true;  // (a GIF of one frame, a WebP: a still, as the others - written as a PNG)
     if (!src || !(jpeg || png)) {
         if (src) CFRelease(src);
-        *error = failure(@"請選擇 JPG、PNG 或 GIF 圖片");
+        *error = failure(kNotAnImage);
         return nil;
     }
     NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
@@ -227,7 +381,7 @@ NSString* import_image(NSString* source, NSString* slot, NSError** error) {
     CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)options);
     CFRelease(src);
     if (!img) {
-        *error = failure(@"請選擇 JPG、PNG 或 GIF 圖片");
+        *error = failure(kNotAnImage);
         return nil;
     }
     NSMutableData* bytes = [NSMutableData data];
@@ -238,7 +392,7 @@ NSString* import_image(NSString* source, NSString* slot, NSError** error) {
     CFRelease(dst);
     CGImageRelease(img);
     if (!ok) {
-        *error = failure(@"請選擇 JPG、PNG 或 GIF 圖片");
+        *error = failure(kNotAnImage);
         return nil;
     }
     return store_image(slot, jpeg ? @".jpg" : @".png", bytes);
@@ -303,6 +457,17 @@ NSDictionary* memory_row(NSString* kind, NSString* key, NSString* value, NSStrin
         @"count" : count ? @(std::max(1, static_cast<int>(std::floor(count.doubleValue + 0.5)))) : (id)NSNull.null,
         @"day" : day ?: (id)NSNull.null, @"note" : note
     };
+}
+
+// a text's characters (code points, as Python's len counts them: one of Extension B and on is two UTF-16 units)
+NSArray<NSString*>* characters(NSString* s) {
+    NSMutableArray* out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < s.length;) {
+        NSUInteger n = CFStringIsSurrogateHighCharacter([s characterAtIndex:i]) && i + 1 < s.length ? 2 : 1;
+        [out addObject:[s substringWithRange:NSMakeRange(i, n)]];
+        i += n;
+    }
+    return out;
 }
 
 // newest first, the rows of no day last, then by what is shown (as Settings.cs Ordered: stable)
@@ -460,6 +625,48 @@ NSDictionary* memory_list(int now) {
             }
         }
     }
+    // #80: the fragments Tab suggests (zh_fragments.json, sent twice and more than another way) - engine/lexicon.py
+    // memory_list's "tab"
+    NSMutableArray *tab_rows = [NSMutableArray array], *context_rows = [NSMutableArray array];
+    if (!clear_habits) {
+        NSDictionary* frag = read_object(data_file(@"zh_fragments.json"));
+        NSDictionary* frag_picks = sub(frag, @"picks");
+        for (NSString* k in frag_picks) {
+            NSDictionary* bucket = sub(frag_picks, k);
+            if (!bucket.count) continue;
+            NSDictionary* days = sub(sub(frag, @"used"), k);
+            NSString* best;
+            double top, second;
+            best_choice(bucket, days, now, &best, &top, &second);
+            if (!best || top < kCorrectionMinUses || top <= second) continue;
+            [tab_rows addObject:memory_row(@"zh_fragment", k, best, best, [k stringByReplacingOccurrencesOfString:@"-" withString:@" "],
+                                           @(top), day_of(days, best), @"")];
+        }
+        // #98: a spelling learned across words with its neighbours (context.json, key 讀音|左右鄰字 - ^ the start, $ the
+        // end - sent twice and more than another way): its readings, and the neighbours with one ＿ a character -
+        // engine/lexicon.py memory_list's "context"
+        NSDictionary* ctx = read_object(data_file(@"context.json"));
+        NSDictionary* ctx_picks = sub(ctx, @"picks");
+        for (NSString* k in ctx_picks) {
+            NSDictionary* bucket = sub(ctx_picks, k);
+            NSRange bar = [k rangeOfString:@"|" options:NSBackwardsSearch];
+            // (the two neighbours as characters, not UTF-16 units: one of Extension B and on is two)
+            NSArray* sides = bar.location == NSNotFound ? @[] : characters([k substringFromIndex:NSMaxRange(bar)]);
+            if (!bucket.count || bar.location == NSNotFound || sides.count != 2) continue;
+            NSDictionary* days = sub(sub(ctx, @"used"), k);
+            NSString* best;
+            double top, second;
+            best_choice(bucket, days, now, &best, &top, &second);
+            if (!best || top < kCorrectionMinUses || top <= second) continue;
+            NSString *left = sides[0], *right = sides[1];
+            NSString* blanks = [@"" stringByPaddingToLength:characters(best).count withString:@"＿" startingAtIndex:0];
+            NSString* around = [NSString stringWithFormat:@"%@%@%@", [left isEqualToString:@"^"] ? @"開頭" : left, blanks,
+                                                          [right isEqualToString:@"$"] ? @"結尾" : right];
+            [context_rows addObject:memory_row(@"context", k, best, best,
+                                               [[k substringToIndex:bar.location] stringByReplacingOccurrencesOfString:@"-" withString:@" "],
+                                               @(top), day_of(days, best), around)];
+        }
+    }
     id simp_rows = NSNull.null;
     if (simp_file) {
         NSMutableArray* rows = [NSMutableArray array];
@@ -490,15 +697,18 @@ NSDictionary* memory_list(int now) {
     }
     return @{
         @"picks" : kept(picks), @"words" : kept(words), @"emails" : kept(emails), @"keys" : kept(key_rows),
-        @"punct" : kept(punct_rows), @"ja" : kept(ja_rows), @"simplified" : simp_rows
+        @"punct" : kept(punct_rows), @"ja" : kept(ja_rows), @"tab" : kept(tab_rows), @"context" : kept(context_rows),
+        @"simplified" : simp_rows
     };
 }
 
-// 已記憶項目: {N, M, S} - the rows of 記憶清單 (#65): N = 選字 + 英文字 + 按鍵 + 標點 (#83) + 日文 (only while 日文輸入 is on:
-// the tab is hidden otherwise), M = Email, S = 簡體模式, -1 without user_simplified.json (#32)
-std::vector<long long> remembered_count(NSDictionary* list, bool japanese) {
+// 已記憶項目: {N, M, S, J} - the rows of 記憶清單 (#65): N = 選字 + 英文字 + 按鍵 + 標點 (#83) + 補字 (#80) + 前後文 (#98),
+// M = Email, S = 簡體模式, -1 without user_simplified.json (#32), J = 日文 (#101: apart, the page shows it while 日文輸入
+// is on)
+std::vector<long long> remembered_count(NSDictionary* list) {
     auto n = [&](NSString* k) -> long long { return [list[k] isKindOfClass:NSArray.class] ? [list[k] count] : -1; };
-    return {n(@"picks") + n(@"words") + n(@"keys") + n(@"punct") + (japanese ? n(@"ja") : 0), n(@"emails"), n(@"simplified")};
+    return {n(@"picks") + n(@"words") + n(@"keys") + n(@"punct") + std::max(0LL, n(@"tab")) + std::max(0LL, n(@"context")),
+            n(@"emails"), n(@"simplified"), std::max(0LL, n(@"ja"))};
 }
 
 // A backup (or the import waiting for the engine) leaves out the rows waiting in forget_list (deleted in 記憶清單, the
@@ -550,10 +760,14 @@ void drop_waiting(NSMutableDictionary* memory, int above = 0) {
         } else if ([kind isEqualToString:@"simp_term"]) {
             nested(mutable_sub(simp, @"replacements"), key, value);
             nested(mutable_sub(simp, @"replacements_used"), key, value);
-        } else if ([kind isEqualToString:@"punct"] || [kind isEqualToString:@"ja_pick"] || [kind isEqualToString:@"ja_phrase"]) {
-            NSMutableDictionary* part = mutable_sub(memory, [kind isEqualToString:@"punct"]      ? @"punct"
-                                                            : [kind isEqualToString:@"ja_pick"] ? @"ja_picks"
-                                                                                                : @"ja_phrases");
+        } else if ([kind isEqualToString:@"punct"] || [kind isEqualToString:@"ja_pick"] || [kind isEqualToString:@"ja_phrase"] ||
+                   [kind isEqualToString:@"zh_fragment"] || [kind isEqualToString:@"context"]) {
+            // (標點記憶 #83; 日文 #36 plan 7; #80's fragments; #98's spellings with their neighbours: each its own file)
+            NSMutableDictionary* part = mutable_sub(memory, [kind isEqualToString:@"punct"]       ? @"punct"
+                                                            : [kind isEqualToString:@"ja_pick"]   ? @"ja_picks"
+                                                            : [kind isEqualToString:@"ja_phrase"] ? @"ja_phrases"
+                                                            : [kind isEqualToString:@"context"]   ? @"context"
+                                                                                                  : @"zh_fragments");
             nested(mutable_sub(part, @"picks"), key, value);
             nested(mutable_sub(part, @"used"), key, value);
         }
@@ -753,7 +967,7 @@ struct Backend {
     NSDictionary* state() {
         NSDictionary* dict = read_dictionary();
         NSDictionary* config = read_config();
-        auto r = remembered_count(memory_list(today()), is_bool(config[@"ja_enabled"]) && [config[@"ja_enabled"] boolValue]);
+        auto r = remembered_count(memory_list(today()));
         return @{
             @"config" : as_on_macos(config),
             @"version" : version(),
@@ -761,6 +975,7 @@ struct Backend {
             @"remembered" : @(r[0]),
             @"rememberedEmails" : @(r[1]),
             @"rememberedSimplified" : r[2] < 0 ? (id)NSNull.null : @(r[2]),
+            @"rememberedJa" : @(r[3]),  // (#101: 日文's rows apart - the page shows them while 日文輸入 is on)
             @"words" : @([dict[@"words"] count]),
             @"shortcuts" : @([dict[@"shortcuts"] count]),
             @"jaWords" : @(read_ja_words().count),  // (日文自訂詞彙, #36 plan 7)
@@ -872,9 +1087,11 @@ struct Backend {
         [memory removeObjectForKey:@"forgot"];
         // 校正記憶 and 代碼記憶 (keys.json), 自訂詞彙 taken with Tab (custom_picks.json), 簡體輸出's own memory
         // (user_simplified.json, #32): files of their own, with the memory
-        // (and 標點記憶 punct.json #83, 日文's phrases ja_phrases.json and 選字學習 ja_picks.json #36)
+        // (and 標點記憶 punct.json #83, 日文's phrases ja_phrases.json and 選字學習 ja_picks.json #36, #80's fragments
+        // zh_fragments.json, #98's spellings with their neighbours context.json)
         for (NSArray* f in @[ @[ @"keys.json", @"keys" ], @[ @"custom_picks.json", @"custom_picks" ], @[ @"punct.json", @"punct" ],
                               @[ @"ja_phrases.json", @"ja_phrases" ], @[ @"ja_picks.json", @"ja_picks" ],
+                              @[ @"zh_fragments.json", @"zh_fragments" ], @[ @"context.json", @"context" ],
                               @[ @"user_simplified.json", @"simplified" ] ]) {
             NSDictionary* part = read_object(data_file(f[0]));
             if (!part) continue;
@@ -1186,7 +1403,7 @@ NSString* reply_json(id idValue, id result, NSError* error) {
 }
 @end
 
-@interface DIMESettings : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
+@interface DIMESettings : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
 @property(strong) NSWindow* window;
 @property(strong) WKWebView* web;
 @property(strong) DIMEPageFiles* files;
@@ -1250,7 +1467,15 @@ NSString* reply_json(id idValue, id result, NSError* error) {
                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                       forMainFrameOnly:YES]];
 
-    NSRect frame = NSMakeRect(0, 0, self.size.width ?: 1000, self.size.height ?: 680);
+    // (#90, Settings.cs: 1160x760 - every page's grey line on one line - or the size the window was left at, never past
+    // the screen's working area; --size, the tests: that size, nothing kept)
+    NSSize want = self.size.width ? self.size : (self.check || self.snapshots ? NSMakeSize(1000, 680) : remembered_size());
+    NSRect work = NSScreen.mainScreen.visibleFrame;
+    if (!self.size.width && work.size.width > 0) {
+        want.width = std::max(760.0, std::min(want.width, work.size.width));
+        want.height = std::max(520.0, std::min(want.height, work.size.height - 28));  // (28: the title bar)
+    }
+    NSRect frame = NSMakeRect(0, 0, want.width, want.height);
     self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -1259,6 +1484,7 @@ NSString* reply_json(id idValue, id result, NSError* error) {
     self.window.title = kTitle;
     self.window.contentMinSize = NSMakeSize(760, 520);
     self.window.releasedWhenClosed = NO;
+    self.window.delegate = self;
     self.web = [[WKWebView alloc] initWithFrame:frame configuration:config];
     self.web.navigationDelegate = self;
     self.web.UIDelegate = self;
@@ -1334,6 +1560,24 @@ NSString* reply_json(id idValue, id result, NSError* error) {
     }];
 }
 
+// kept when closed in its normal state (full screen or minimized: the size it had before is kept) - not by the tests
+- (void)rememberSize {
+    if (self.size.width || self.check || self.snapshots || !self.window) return;
+    NSWindowStyleMask m = self.window.styleMask;
+    if ((m & NSWindowStyleMaskFullScreen) || self.window.miniaturized) return;
+    NSSize s = [self.window contentRectForFrameRect:self.window.frame].size;
+    [NSUserDefaults.standardUserDefaults setInteger:std::lround(s.width) forKey:@"SettingsWidth"];
+    [NSUserDefaults.standardUserDefaults setInteger:std::lround(s.height) forKey:@"SettingsHeight"];
+}
+
+- (void)windowWillClose:(NSNotification*)n {
+    [self rememberSize];
+}
+
+- (void)applicationWillTerminate:(NSNotification*)n {
+    [self rememberSize];
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app {
     return YES;
 }
@@ -1385,17 +1629,22 @@ NSString* reply_json(id idValue, id result, NSError* error) {
     if ([op isEqualToString:@"openBackup"] || [op isEqualToString:@"pickImage"]) {
         bool image = [op isEqualToString:@"pickImage"];
         NSOpenPanel* p = [NSOpenPanel openPanel];
-        p.allowedContentTypes = image ? @[ UTTypeJPEG, UTTypePNG, UTTypeGIF ] : @[ UTTypeJSON ];
+        p.allowedContentTypes = image ? @[ UTTypeJPEG, UTTypePNG, UTTypeGIF, UTTypeWebP ] : @[ UTTypeJSON ];
         [p beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
             if (r != NSModalResponseOK) return [self reply:idValue result:NSNull.null error:nil];
             NSString* path = p.URL.path;
             if (!image) return [self reply:idValue result:self->_backend.read_backup(path) error:nil];
-            NSError* error = nil;
-            NSString* file = import_image(path, str(args[@"slot"]), &error);
-            // (name: the user's file as it was named, shown on the page)
-            [self reply:idValue
-                 result:file ? @{@"file" : file, @"url" : image_url(file), @"name" : path.lastPathComponent} : nil
-                  error:error];
+            // (away from the window: an animated WebP made an APNG takes seconds)
+            NSString* slot = str(args[@"slot"]);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError* error = nil;
+                NSString* file = import_image(path, slot, &error);
+                // (name: the user's file as it was named, shown on the page)
+                NSDictionary* result = file ? @{@"file" : file, @"url" : image_url(file), @"name" : path.lastPathComponent} : nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self reply:idValue result:result error:error];
+                });
+            });
         }];
         return;
     }

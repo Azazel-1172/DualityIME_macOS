@@ -106,6 +106,14 @@ public:
     virtual bool in_terminal() = 0;
     // 框選查詢: two Control taps - what is selected in the field, looked up (text_service.cpp open_lookup)
     virtual void open_lookup() {}
+    // ⌘V while typing (#107): the clipboard's text, or false - no text there (a picture, files)
+    virtual bool clipboard_text(std::u16string& out) {
+        out.clear();
+        return false;
+    }
+    // a program with a terminal of its own in a window like a web page's (VS Code...): several lines pasted there stay
+    // its own (text_service.cpp embeds_terminal)
+    virtual bool embeds_terminal() { return false; }
 };
 
 // the input method's windows (panels.mm)
@@ -164,6 +172,8 @@ public:
 private:
     bool test_key_down(const KeyEvent& k);
     bool ctrl_punct_key(const KeyEvent& k);
+    char32_t ctrl_mark_char(const KeyEvent& k) const;  // ...the mark it types: the key's, 1 6 9 0 shifted (! ^ ( ), #112)
+    bool paste_key(const KeyEvent& k);  // ⌘V while typing that the engine takes (#107): paste_text_ read
     bool is_width_key(const KeyEvent& k) const;
     bool is_script_key(const KeyEvent& k) const;
     bool is_hotkey(const ImeSettings::Hotkey& h, const KeyEvent& k) const;  // the key with exactly its modifiers
@@ -195,6 +205,9 @@ private:
     double shift_down_at_ = 0;
     bool ctrl_down_ = false, ctrl_alone_ = false;
     double ctrl_down_at_ = 0, ctrl_tapped_at_ = 0;
+    // ⌘V while typing (#107): the clipboard's text test_key_down's paste_key read, key_down sends it
+    std::u16string paste_text_;
+    bool paste_ready_ = false;
 
     // 接續前文選字 (#37): what was sent last
     std::u16string sent_text_;

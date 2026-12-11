@@ -23,6 +23,7 @@ struct NextNode {
 namespace {
 
 constexpr uint32_t VERSION2 = 2;
+constexpr uint32_t VERSION3 = 3;  // (+ the tier after the header: 1 plus, 2 max - engine/lm_next.py TIERS)
 constexpr uint32_t ARCH_TF = 1, ARCH_GA = 2;
 constexpr int EN_ID = 2;  // "<en>" (engine/lm_next.py)
 constexpr int MATVEC_ROWS = 32;  // (rows per task of matvecs: a multiple of 4)
@@ -112,7 +113,7 @@ std::unique_ptr<NextLM> NextLM::load(const std::wstring& path) {
     char magic[4];
     uint32_t h[F_COUNT];
     if (!file.read(magic, 4) || std::memcmp(magic, "DLM2", 4) != 0 || !file.read(h, sizeof h)) return nullptr;
-    if (h[F_VERSION] != VERSION2 || h[F_Q] != Q || h[F_MUL] != MUL_SHIFT || h[F_ACT] != ACT_RANGE ||
+    if ((h[F_VERSION] != VERSION2 && h[F_VERSION] != VERSION3) || h[F_Q] != Q || h[F_MUL] != MUL_SHIFT || h[F_ACT] != ACT_RANGE ||
         h[F_EXP] != EXP_RANGE || h[F_LOGB] != LOG_BITS)
         return nullptr;
     const uint64_t arch = h[F_ARCH], V = h[F_VOCAB], E = h[F_EMB], D = h[F_DIM], L = h[F_LAYERS], H = h[F_HEADS],
@@ -121,8 +122,15 @@ std::unique_ptr<NextLM> NextLM::load(const std::wstring& path) {
     // (sizes no model has, before anything is allocated; and arch 1 adds its embedding to the layers' width)
     if (V < 3 || V > (1u << 22) || E < 1 || E > 8192 || D < 1 || D > 8192 || L < 1 || L > 64) return nullptr;
     if (arch == ARCH_TF && (E != D || F < 1 || F > 32768)) return nullptr;
-    std::string texts[2];
+    std::string file_tier;
     int64_t at = 4 + static_cast<int64_t>(sizeof h);
+    if (h[F_VERSION] == VERSION3) {
+        uint32_t code = 0;
+        if (!file.read(&code, sizeof code) || (code != 1 && code != 2)) return nullptr;
+        file_tier = code == 1 ? "plus" : "max";
+        at += sizeof code;
+    }
+    std::string texts[2];
     for (auto& t : texts) {
         uint32_t n = 0;
         if (!file.u32(n)) return nullptr;
@@ -180,6 +188,7 @@ std::unique_ptr<NextLM> NextLM::load(const std::wstring& path) {
     lm->inv_sqrt_q16_ = h[F_INVSQRT];
     lm->weight_ = h[F_WEIGHT] / 1000.0;
     lm->context_max_ = static_cast<int>(std::min<uint32_t>(h[F_CTXMAX], 1u << 20));
+    lm->file_tier_ = file_tier;
     ustr chars, lines;
     if (!utf8_text(texts[0], chars) || !utf8_text(texts[1], lines)) return nullptr;
     std::vector<ustr> vocab = split(chars, U'\n');
@@ -288,7 +297,8 @@ std::vector<std::vector<int64_t>> NextLM::matvecs(const Linear& l, const std::ve
     const size_t tasks = (static_cast<size_t>(rows) + MATVEC_ROWS - 1) / MATVEC_ROWS;
     auto task = [&](size_t t, int) {
         const int r0 = static_cast<int>(t) * MATVEC_ROWS, r1 = std::min(rows, r0 + MATVEC_ROWS);
-        for (size_t b = 0; b < B; ++b) {
+        size_t b0 = 0;
+        for (size_t b = b0; b < B; ++b) {
             int r = r0;
             for (; r < r1; ++r)
                 out[b][r] = requant_shift(dot(l.q.data() + static_cast<size_t>(r) * l.n, x16[b].data(), l.n), l.m[r],

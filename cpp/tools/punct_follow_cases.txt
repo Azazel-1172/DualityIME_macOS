@@ -1,0 +1,21 @@
+# e2e-args: -Config cpp/tools/punct_follow_config.json
+# 標點跟著前面的字 (#112, GitHub Issue #18, the user 2026-11-30) on, its widths as they come: a mark after Chinese full width,
+# after English or digits half, past a space by the character before it; joined to English on both sides half always
+# (a@b.com, https://, 1,000); at the start of a line as what was sent last; a closing bracket as its opening one
+# (findings #388), past marks alone (#389). Ctrl + 1 6 9 0 type ！……（） in a text box
+# (with Ctrl + 標點打全形 on, as it comes - 3.3.1 left them to the program). One engine for all lines.
+#   make e2e E2E=cpp/tools/punct_follow_cases.txt
+su3?{ENTER} => 你？
+su3,cl3{ENTER} => 你，好
+su3 ?{ENTER} => 你 ？
+hello?{ENTER} => hello?
+su3hello, world{ENTER} => 你hello, world
+a@b.com{ENTER} => a@b.com
+3,{ENTER} => 3,
+su3{ENTER}!{ENTER} => 你！
+su3{^1}{ENTER} => 你！
+su3{^6}{ENTER} => 你……
+su3{^9}cl3{^0}{ENTER} => 你（好）
+su3(hello){ENTER} => 你（hello）
+hello (su3){ENTER} => hello (你)
+su3~?{ENTER} => 你~？

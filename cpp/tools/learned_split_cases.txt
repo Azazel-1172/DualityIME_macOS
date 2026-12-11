@@ -1,0 +1,24 @@
+# End-to-end checks of #99 E'' (learned_split_user.json: 再做 picked 4 times and 在做 once, the reading learned two ways,
+# as in the user's memory; 前文 once, learned one way only): 正在做 is not 政再做 (再做 starts inside 正在, the word the run
+# has without the memory, and the memory itself is split - the context decides); 我再做 and 再做 as learned; 沒前文 keeps
+# its learned 前文 across 沒錢, also beside 再做 (findings #413); 你再 learned once and 什麼 as ㄕㄣˊ ㄇㄛ˙: 你在做什麼 is
+# not 你再做什麼 (你再 reaches the split reading from the left, findings #412), 你再說一次 as learned; 再做事 3 times and
+# 現在 once: 現在做事 (現在, as the run without the memory writes it, keeps its bonus, findings #414); 不再做事, 我再做事
+# as learned (再做事, one way, keeps its bonus starting at the split ㄗㄞˋ of 不再｜作是, findings #416) (the user 2026-11-29:
+# 正在做 typed 正再做; 好 那你在做什麼 chose 再)
+#   make e2e E2E=cpp/tools/learned_split_cases.txt
+# e2e-args: -User cpp/tools/learned_split_user.json
+5/4y94yji4{ENTER} => 正在做
+ji35/4y94yji4{ENTER} => 我正在做
+ji3y94yji4{ENTER} => 我再做
+y94yji4{ENTER} => 再做
+ao6fu06jp6{ENTER} => 沒前文
+ao6fu06jp6y94yji4{ENTER} => 沒前文再做
+5/4y94yji4ao6fu06jp6{ENTER} => 正在做沒前文
+cl3 s84su3y94yji4gp6ai7{ENTER} => 好 那你在做什麼
+su3y94yji4gp6ai7{ENTER} => 你在做什麼
+su3y94gji u h4{ENTER} => 你再說一次
+vu04y94yji4g4{ENTER} => 現在做事
+ji3vu04y94yji4g4{ENTER} => 我現在做事
+ji3y94yji4g4{ENTER} => 我再做事
+1j4y94yji4g4{ENTER} => 不再做事

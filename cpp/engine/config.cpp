@@ -13,6 +13,10 @@ const Json& Config::defaults() {
         j["lm_context_len_max"] = Json(64);  // ...the same for max
         j["punctuation"] = Json("half");     // "half": , . ?   "full": ，。？
         j["space"] = Json("half");           // "half" or "full" (　) when typing a space on its own
+        j["punct_follow"] = Json(false);     // 標點跟著前面的字 (#112): a mark's width by the text before it, not "punctuation":
+        j["punct_after_zh"] = Json("full");  // ...after Chinese (簡體 and 注音文 too)
+        j["punct_after_en"] = Json("half");  // ...after English and digits (one joined to them on both sides: half always)
+        j["punct_after_ja"] = Json("full");  // ...after Japanese (full: its own 、。？！)
         j["full_width"] = Json(false);       // 全形 mode (Shift+Space)
         j["ctrl_full_punct"] = Json(true);   // Ctrl + a punctuation key types its full-width mark (Ctrl+, -> ，); a new name, see engine/config.py
         j["symbols_stay_open"] = Json(false);  // 符號鍵盤選完不關 (#49): the symbol keyboard stays open, Esc / × close it

@@ -1,7 +1,8 @@
 """The next student (#41) for the engines: a float prototype (tools/lm/next/models.py) -> the integer tables of
-engine/lm_next.py -> a version 2 lm.bin.
+engine/lm_next.py -> a version 3 lm.bin (the tier it is made for after the header).
 
-    py -3 tools/lm/next/quantize_next.py <model.pt> <out lm.bin> [--weight 0.60] [--context-max 32] [--check N] [--data NAME]
+    py -3 tools/lm/next/quantize_next.py <model.pt> <out lm.bin> --tier plus|max|ja [--weight 0.60] [--context-max 32]
+        [--check N] [--data NAME]
         (--thresholds <file of "reading<TAB>q16" lines> | --no-thresholds)
 
 <model.pt> next to its .json (models.from_cfg's sizes: pretrain.py or distill.py --next writes it). --weight: the
@@ -52,8 +53,14 @@ def tables():
             "log": np.round(np.log1p(np.arange(LOG_SIZE) / LOG_SIZE) * ONE).astype(np.int32)}
 
 
-def quantize(model, weight=0.6, context_max=32):
-    """(header dict, tables dict) of engine/lm_next.py for a models.TinyTransformer or models.GruAttn."""
+def quantize(model, weight=0.6, context_max=32, tier=None):
+    """(header dict, tables dict) of engine/lm_next.py for a models.TinyTransformer or models.GruAttn. tier: the tier the
+    model is made for ("plus" / "max"), recorded in the version 3 file - a file never runs under another tier's
+    parameters (engine/lm.py load_file; 2026-12-04); "ja": the Japanese model (items/36, data/ja_lm.bin), no Chinese
+    tier, written as version 2 as before - its own path reads any version and checks no tier (findings #492)."""
+    codes = {name: code for code, name in lm_next.TIERS.items()}
+    if tier not in codes and tier != "ja":
+        raise ValueError(f"give the tier the model is made for: tier={' or '.join(map(repr, [*codes, 'ja']))}, not {tier!r}")
     cfg = model.cfg
     sd = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
     t = dict(tables())
@@ -94,6 +101,10 @@ def quantize(model, weight=0.6, context_max=32):
          "dim": dim, "layers": layers, "heads": heads, "ffn": ffn, "act_range": ACT_RANGE, "exp_range": EXP_RANGE,
          "log_bits": LOG_BITS, "inv_sqrt_q16": int(round(65536 / math.sqrt(dim // heads))),
          "lm_weight_milli": int(round(weight * 1000)), "context_max": context_max}
+    if tier == "ja":
+        h["version"] = 2
+    else:
+        h["tier"] = codes[tier]
     return h, t
 
 
@@ -105,7 +116,7 @@ def check_bounds(h, t):
 
 
 def export(h, t, vocab, thresholds, out_path):
-    """Writes the version 2 file (layout in engine/lm_next.py)."""
+    """Writes the version 3 file (layout in engine/lm_next.py): the header, then the tier."""
     check_bounds(h, t)
     shapes = lm_next.array_shapes(h)
     if len(vocab) != h["vocab"]:
@@ -114,6 +125,10 @@ def export(h, t, vocab, thresholds, out_path):
     ttext = "\n".join(f"{r}\t{int(v)}" for r, v in sorted(thresholds.items())).encode("utf-8")
     with open(out_path, "wb") as f:
         f.write(lm_next.MAGIC + struct.pack("<%dI" % len(lm_next.HEADER), *(int(h[k]) for k in lm_next.HEADER)))
+        if (h["version"], h.get("tier") in lm_next.TIERS) not in ((3, True), (2, False)):
+            raise ValueError(f"version {h['version']}, tier {h.get('tier')}: quantize() makes the header")
+        if h["version"] == 3:
+            f.write(struct.pack("<I", h["tier"]))
         f.write(struct.pack("<I", len(vtext)) + vtext)
         f.write(struct.pack("<I", len(ttext)) + ttext)
         for name in lm_next.array_names(h["arch"], h["layers"]):
@@ -171,6 +186,9 @@ def main(argv):
     pt, out = argv[0], argv[1]
     weight = float(argv[argv.index("--weight") + 1]) if "--weight" in argv else 0.6
     context_max = int(argv[argv.index("--context-max") + 1]) if "--context-max" in argv else 32
+    if "--tier" not in argv:
+        sys.exit("give --tier plus|max (recorded in the file, engine/lm.py load_file) or ja (the Japanese model: version 2)")
+    tier = argv[argv.index("--tier") + 1]
     thresholds = {}
     if "--thresholds" not in argv and "--no-thresholds" not in argv:
         # (an empty table turns the model's check of digits out of order off: 817 stays a number - code-reviewer)
@@ -187,7 +205,7 @@ def main(argv):
     from common import WORK
     data = argv[argv.index("--data") + 1] if "--data" in argv else "next"  # (--data NAME: WORK/NAME, as pretrain.py)
     vocab = open(os.path.join(WORK, data, "vocab.txt"), encoding="utf-8").read().rstrip("\n").split("\n")
-    h, t = quantize(model, weight, context_max)
+    h, t = quantize(model, weight, context_max, tier)
     export(h, t, vocab, thresholds, out)
     print(f"{pt} -> {out} ({os.path.getsize(out) / 1e6:.1f} MB)")
     if "--check" in argv:

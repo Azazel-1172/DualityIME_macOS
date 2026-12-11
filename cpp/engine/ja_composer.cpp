@@ -151,11 +151,25 @@ std::vector<JaSegment> JaComposer::segments() const {
     return out;
 }
 
+ustr ja_half_marks(const ustr& text, const Config& config) {
+    // see engine/ja_composer.py half_marks (#112, the user 2026-11-30: 中日混打 and 純日文 alike; 全形 mode: full)
+    if (!config.flag("punct_follow") || config.text("punct_after_ja") != "half" || config.flag("full_width")) return text;
+    ustr out = text;
+    for (char32_t& c : out) {
+        if (c == U'、') c = U',';
+        else if (c == U'。') c = U'.';
+        else if (c == U'？') c = U'?';
+        else if (c == U'！') c = U'!';
+    }
+    return out;
+}
+
 void JaComposer::render() {
     convert_now();
     auto segs = segments();
     ustr text;
     for (auto& s : segs) text += s.surface;
+    text = ja_half_marks(text, config_);  // (#112)
     size_t at = text.size();
     if (caret_ >= 0) {
         at = 0;
@@ -468,6 +482,7 @@ bool JaComposer::open_candidates(const JaSegment* seg) {
         cand_pins_.push_back(p);
         cand_alt_.push_back(-1);
     }
+    for (auto& c : candidates) c = ja_half_marks(c, config_);  // (#112 findings #396: as the text shows them)
     cand_index = 0;
     return true;
 }
@@ -536,7 +551,8 @@ ustr JaComposer::flush() {
     // (plan 7: the picks sent, the ones used as remembered renewed - not under a kana lock, findings #225)
     if (user_) user_->learn_sent(path_, pins, kana_lock == "auto");
     // (what is sent is the next conversion's context: its last word; none after a sentence end or kana as typed)
-    bool ends = !out.empty() && (out.back() == U'。' || out.back() == U'？' || out.back() == U'！');
+    bool ends = !out.empty() && (out.back() == U'。' || out.back() == U'？' || out.back() == U'！' || out.back() == U'.' ||
+                                 out.back() == U'?' || out.back() == U'!');  // (#112: half too)
     bool keep = !path_.empty() && kana_lock == "auto" && !out.empty() && !ends;
     context_sid_ = keep ? ja_word_sid(d_, bigram_, path_.back()) : -1;
     if (keep) {  // (plan 5b: the model's context, the last JA_LM_CONTEXT units of the Japanese sent)

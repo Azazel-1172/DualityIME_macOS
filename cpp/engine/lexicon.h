@@ -55,6 +55,25 @@ public:
     const std::vector<ustr>& reading_order() const { return order_; }  // first appearance in the file
     // phrase -> log10 of its total over all its readings
     const std::unordered_map<ustr, double>& reading_mass() const { return reading_mass_; }
+    // (reading, phrase) whose pair term carries the reading's share of the phrase too (#106; engine/lexicon.py
+    // _shared_readings): those of standin_readings.txt beside the dictionary with their words, and a character's
+    // unranked reading under RARE_SHARE of its words
+    bool shared(const ustr& reading, const ustr& phrase) const;
+    // shared for the syllables readings[i..i+l) - the phrase looked up first, no string built (Composer's edge, every edge
+    // of the search: 3.3.2 built reading TAB phrase for each, 9-11% slower a key)
+    bool shared_at(const ustr& phrase, const std::vector<ustr>& readings, int i, int l) const;
+    // the share off: shared / shared_at say no while it is (a pick's guess without it, Composer::keep_before - one
+    // request at a time touches the engine, engine_main's lock)
+    void share_off(bool off) const { share_off_ = off; }
+    // #114: a syllable -> the dictionary's own candidates for it (composer.cpp plain_candidates: phrase_candidates with no
+    // user), kept once worked out - the dictionary never changes once loaded; one request at a time, as above
+    std::unordered_map<ustr, std::vector<Scored>, UstrHash>& plain_cache() const { return plain_; }
+    // #114: a reading key -> the dictionary's part of phrase_candidates (lookup, then sandhi_lookup's words, unsorted),
+    // kept once worked out (composer.cpp dictionary_part, which empties it when it grows too big)
+    std::unordered_map<ustr, std::vector<Scored>, UstrHash>& dictionary_cache() const { return dictionary_; }
+    // a word the dictionary reads as these syllables with other tones (as reads_with_other_tones looks) with a character
+    // whose syllable here is a shared reading: 多汁, ㄉㄨㄛ-ㄓ, for ㄉㄨㄛˊ ㄓ (engine/lexicon.py other_tone_shares)
+    bool other_tone_shares(const std::vector<ustr>& readings) const;
 
     // Longer phrases whose readings start with `readings`: ㄕㄣˊ -> 神奇, 神經...
     std::vector<const Completion*> completions(const std::vector<ustr>& readings) const;
@@ -105,8 +124,13 @@ private:
     std::vector<std::pair<ustr, ustr>> name_rows_;  // (reading key, written) of every name, names.txt's order
     mutable bool name_prefix_built_ = false;
     mutable std::unordered_map<ustr, std::vector<std::pair<int, int>>> name_prefix_;  // -> (row, characters)
+    mutable std::unordered_map<ustr, std::vector<Scored>, UstrHash> plain_;       // (plain_cache)
+    mutable std::unordered_map<ustr, std::vector<Scored>, UstrHash> dictionary_;  // (dictionary_cache)
     std::vector<ustr> order_;
     std::unordered_map<ustr, double> reading_mass_;
+    void load_shared(const std::wstring& standin_path);
+    std::unordered_map<ustr, std::vector<ustr>> shared_;  // phrase -> its readings ("-"-joined) that share
+    mutable bool share_off_ = false;           // (share_off)
     mutable bool by_start_built_ = false;
     mutable std::unordered_map<ustr, std::vector<Completion>> by_start_;
     std::vector<const ustr*> other_tones(const std::vector<ustr>& readings) const;
@@ -159,6 +183,8 @@ bool is_one_key(const std::string& raw);  // one letter or digit key, with or wi
 bool is_custom_english(const std::string& word);  // an English word the user can add to 自訂詞彙 (iPhone15 too)
 // a word of 自訂詞彙 mixing Chinese with English letters or digits (PQC技法的ABC功能): see engine/lexicon.py
 bool is_custom_mixed(const ustr& word);
+bool custom_zhuyin_word(const ustr& word, ustr& han, ustr& syms);  // #104: 好ㄉ -> 好, ㄉ
+ustr custom_han_reading(const ustr& word, const ustr& reading);    // #104: AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ -> ㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ
 // (CustomUnit: above Lexicon)
 // zhuyin symbols (and tone marks), at least one symbol: ㄅㄨㄚ, ㄏㄏ, ㄍㄢˋ
 bool is_zhuyin_text(const ustr& text);
@@ -204,9 +230,20 @@ public:
     std::vector<Change> learn_only(const std::string& keys, const ustr& choice);
     void forget();                 // 全部清除 (on or off)
     bool forget_choice(const std::string& keys, const ustr& choice);  // 記憶清單 (#65): one choice, true if there
+    // #98 (E3): the keys starting with prefix whose count of choice is 1 at least (engine/lexicon.py ContextMemory.places)
+    size_t places(const std::string& prefix, const ustr& choice) const;
+    // #98 (findings #399): some key starts with prefix (engine/lexicon.py ContextMemory.has_readings)
+    bool has_prefix(const std::string& prefix) const;
     // a backup restored (on or off); last_wins (日文選字學習, findings #210): of each reading one way, the one picked last
     void merge(const Json& raw, bool last_wins = false);
     size_t size() const;
+    unsigned version() const { return version_; }
+    // the day these keys' choice was last used, or none
+    std::optional<int> day(const std::string& keys, const ustr& choice) const;
+    // #80 (engine/lexicon.py ZhFragmentMemory.starting): (text, its readings, faded count) of the key strings in effect
+    // whose readings start with these and are longer, written starting with chars
+    std::vector<std::tuple<ustr, std::vector<ustr>, double>> starting(const std::vector<ustr>& readings,
+                                                                      const ustr& chars) const;
     // the key strings with picks (plan 6: the user's phrases starting with what is typed), in key order
     std::vector<std::string> keys() const {
         std::vector<std::string> out;
@@ -215,6 +252,12 @@ public:
         return out;
     }
     void save();
+    // #80: what a send learned, written by flush() - after the engine replied to the key (Composer::after_reply): a
+    // whole file of 20,000 fragments took 54 ms, not to be waited for; save() writes at once
+    void save_later() { unsaved_ = true; }
+    void flush() {
+        if (unsaved_) save();
+    }
     bool loaded() const { return loaded_; }
     // never write keys.json again (UserModel::keep_files)
     void keep_file() { keep_file_ = true; }
@@ -239,6 +282,7 @@ private:
     mutable std::pair<int, unsigned> codes_key_{-1, ~0u};
     mutable std::unordered_set<std::string> codes_;
     mutable std::pair<unsigned, bool> splits_{~0u, false};  // (version, any split key), for has_splits()
+    bool unsaved_ = false;  // (save_later: what a send learned, not written yet)
 };
 
 // How often each word of 自訂詞彙 was taken with Tab (custom_picks.json next to user.json, a file of its own):
@@ -336,6 +380,8 @@ public:
         punct.keep_file();
         ja_phrases.keep_file();
         ja_picks.keep_file();
+        zh_fragments.keep_file();
+        contexts.keep_file();
     }
 
     OrderedMap<ustr, OrderedMap<ustr, double>> phrases;
@@ -356,6 +402,8 @@ public:
     // its Chinese and mixed words (大谷翔平, PQC技法的ABC功能) in dictionary.json's order, with their units (#13)
     std::vector<std::pair<ustr, std::vector<CustomUnit>>> custom_entries;
     std::unordered_set<ustr> custom_zhuyin;  // 注音文 in 個人詞庫 (ㄅㄨㄚ): offered where its keys are typed
+    // (#104) 注音文 -> (syllables, characters) of 個人詞庫's 好ㄉ, 很好ㄉ: read at once right after those syllables
+    std::unordered_map<ustr, std::vector<std::pair<std::vector<ustr>, ustr>>> custom_zhuyin_words;
     std::map<std::string, ustr> shortcuts;               // keys (lower case) -> text, sorted
     std::map<ustr, std::vector<ustr>> chinese_shortcuts;  // 映射詞彙 both ways: Chinese side as shown -> the other side(s)
     CorrectionMemory corrections;  // 注音自動校正's picks, in a file of their own (read once the setting is on)
@@ -363,6 +411,10 @@ public:
     CorrectionMemory punct;  // 標點記憶 (#83), in a file of its own (punct.json)
     CorrectionMemory ja_phrases;  // 日文's phrases sent (#36 plan 6, ja_phrases.json; engine/lexicon.py JaPhraseMemory)
     CorrectionMemory ja_picks;    // 日文選字學習 (#36 plan 7, ja_picks.json; engine/lexicon.py JaPickMemory)
+    CorrectionMemory zh_fragments;  // #80: the Chinese sent, 2-4 characters, for Tab (zh_fragments.json; ZhFragmentMemory)
+    // #98: a spelling learned across words with its neighbours, key 讀音|左右鄰字 (context.json; engine/lexicon.py
+    // ContextMemory)
+    CorrectionMemory contexts;
     // 日文自訂詞彙 (#36 plan 7): reading -> word from ja_dictionary.json, read again when the file changed
     // (engine/lexicon.py UserModel.ja_words)
     const std::map<ustr, std::vector<ustr>>& ja_words();

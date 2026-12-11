@@ -25,8 +25,10 @@ installer/ third_party/webview2/              ✗ 不帶進來（Windows 專用�
   - `macos/ime/panels.*`：上游 `cpp/tip/ui.cpp`、`appearance.cpp` 的視窗（候選字、替換列、補字提示、注音提示、符號鍵盤、快速填入、中／英提示、自訂外觀），尺寸與位置的算法照上游，用 AppKit 畫
   - `macos/common/anim_image.mm`：自訂外觀的動圖（GIF、APNG），上游 `cpp/common/anim_image.cpp` 的移植：標頭照搬（`cpp/common/anim_image.h`），GIF 自己讀（WIC 換成手寫的 LZW 解碼），APNG 每格用 ImageIO 解碼，合成、延遲與 `frame_at` 照上游，所以每一格和 Windows 版一樣（`tests/test_anim_image.py` 經 `sz_trace --anim` 和 Pillow 比對）
   - `macos/ime/controller.mm`：InputMethodKit 的控制器（按鍵轉換、組字文字、輸入選單裡的設定），`main.mm`：程序進入點與註冊輸入法
+    - 詞庫在程序啟動後於背景載入（這台約 0.8 秒）；這段時間按的鍵等它載完，最多等到按鍵後 2.5 秒（上游 #92 `engine_client.cpp` 的 `kStartWaitMs`），等不到就交給程式、10 秒內不再等
+    - 上游打字中按 Ctrl＋V 由引擎貼上（#107），macOS 的貼上是 ⌘V：`frontend.cpp` `paste_key` 認 ⌘V，剪貼簿由 `ImeClient::clipboard_text`（NSPasteboard）讀；多行文字在終端機與 VS Code 系列（`embeds_terminal`）照舊交給程式
 - **兩支輔助 App**（`macos/apps/`，裝在輸入法的 `Contents/SharedSupport`）
-  - `settings.mm`：設定視窗。WKWebView 顯示上游的設定頁（`settings/ui`，`make sync` 照搬），網頁的請求由 `Settings.cs` Backend 的移植處理（設定、個人詞庫、快速填入、自訂外觀的照片、備份）；`mac.js` 先於網頁載入：提供網頁用的 WebView2 訊息介面（`window.chrome.webview`），並藏掉 Windows 專用的列、改寫幾句說明
+  - `settings.mm`：設定視窗。WKWebView 顯示上游的設定頁（`settings/ui`，`make sync` 照搬），網頁的請求由 `Settings.cs` Backend 的移植處理（設定、個人詞庫、快速填入、自訂外觀的照片、備份）；自訂外觀的動圖（#118）：GIF、APNG 用輸入法自己的解碼器（`anim_image.mm`，ImageIO 合成 GIF 的透明區塊與 APNG 的預設圖和 Windows 不同）取每一格，WebP 用 ImageIO，需要縮小時寫成 APNG（ImageIO）；上游所有格合起來超過 64MB 就拒收，macOS 版再縮小到放得下為止（長邊最小 160）；視窗大小記在 NSUserDefaults（`SettingsWidth`、`SettingsHeight`，#90）；`mac.js` 先於網頁載入：提供網頁用的 WebView2 訊息介面（`window.chrome.webview`），並藏掉 Windows 專用的列、改寫幾句說明
   - `lookup.mm`：框選查詢（`Lookup.cs` 的移植）。輸入法在連按兩下 Control 時，把文字框裡選取的文字交給它
   - `userdata.h`：兩者共用的使用者資料夾、JSON、注音（`data/lexicon.txt`）與詞庫規則
 - **「應用程式」裡的「兩儀輸入法 設定」**（`macos/apps/launcher.mm`）：Windows 版開始功能表的「兩儀輸入法設定」捷徑。`make install` 把它放進 `/Applications`（不能寫入時放 `~/Applications`），Launchpad、Spotlight、Finder 都找得到；它只打開裝好的輸入法裡的設定視窗就結束（設定 App 要留在輸入法的 `SharedSupport` 才找得到詞庫與模型）

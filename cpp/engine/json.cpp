@@ -1,5 +1,6 @@
 #include "json.h"
 
+#include <unordered_map>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -111,6 +112,9 @@ struct Parser {
             Json o = Json::object();
             ws();
             if (i < s.size() && s[i] == '}') { ++i; return o; }
+            // (past 32 members the keys are indexed: operator[] searched them all for each new one, the square of the
+            // keys - 20,000 of #80's fragments took 815 ms to read)
+            std::unordered_map<std::string, size_t> at;
             for (;;) {
                 ws();
                 std::string k;
@@ -120,7 +124,19 @@ struct Parser {
                 ++i;
                 Json v = value(depth + 1);
                 if (!ok) return {};
-                o[k] = std::move(v);  // a repeated key keeps its first place, like Python
+                auto& members = o.members();
+                if (members.size() < 32) {
+                    o[k] = std::move(v);  // a repeated key keeps its first place, like Python
+                } else {
+                    if (at.empty())
+                        for (size_t m = 0; m < members.size(); ++m) at.emplace(members[m].first, m);
+                    if (auto it = at.find(k); it != at.end()) {
+                        members[it->second].second = std::move(v);  // (its first place, the last value)
+                    } else {
+                        at.emplace(k, members.size());
+                        members.emplace_back(std::move(k), std::move(v));
+                    }
+                }
                 ws();
                 if (i < s.size() && s[i] == ',') { ++i; continue; }
                 if (i < s.size() && s[i] == '}') { ++i; return o; }

@@ -122,8 +122,10 @@ youtube2; 5j/ {ENTER} => youtube當中
 {PASSWORD}su3cl3 => su3cl3
 {PASSWORD}claude => claude
 ji3{ENTER} => 我
-# a symbol key with nothing typed goes out at once; in a sentence it waits for Enter
-[{ESC} => [
+# a symbol key with nothing typed goes out at once; in a sentence it waits for Enter; a key with a Chinese mark ([)
+# waits with nothing typed too (#97), so Esc drops it
+[{ESC} => 
+[{ENTER} => [
 =su3{ESC} => =
 su3[{ESC} => 
 sugatau,4au04{ENTER} => sugata頁面
@@ -188,3 +190,13 @@ rup wu0 2k7mochi5p 2k7a06cl3t {ENTER} => 今天的mochi真的蠻好吃
 # (reported: 已經選好的字 came out 以精選好的字; sent at 選, where it was 以精選: typed on, 長句選字加強
 # put it right by itself)
 cjo41j4cjo4fm4e93{ENTER}u3ru/ vm03{ENTER} => 會不會去改已經選
+# #103: c. + space is 齁 (ㄏㄡ was obscure in the dictionary and the keys came out English c.)
+c. {ENTER} => 齁
+cl3c. {ENTER} => 好齁
+# #103 (the user: not 齁 alone): the other reading lifted out of obscure - 孬 ㄋㄠ (囔 啷 噌 left out: their keys
+# s; x; h/ are typed as they are in code, findings #285)
+sl {ENTER} => 孬
+x; ji3{ENTER} => x; 我
+# initials with dots stay English once c. + space is 齁 (findings #361: a.肉齁d), also right after a tone key (#363)
+a.b.c. d{ENTER} => a.b.c. d
+ji3a.b.c. d{ENTER} => 我a.b.c. d

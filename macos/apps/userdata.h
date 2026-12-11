@@ -238,19 +238,29 @@ inline NSString* zhuyin(NSString* text) {
     return [parts componentsJoinedByString:@" "];
 }
 
-// the settings page's 填入注音 (Settings.Readings): each run of Chinese characters as a word of the dictionary, else
-// one character at a time; English letters, digits and spaces have none ("" when a character is unknown)
+// the settings page's 填入注音 (Settings.Readings): the whole word (#104) - each run of Chinese characters as 注音, the
+// run as a word of the dictionary, else one character at a time - and English letters, digits, spaces and 注音文 as they
+// are (AMI新功能: AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, 好ㄉ: ㄏㄠˇㄉ); "" when a character has no 注音
 inline NSString* word_reading(NSString* word) {
-    NSMutableArray* syllables = [NSMutableArray array];
+    NSMutableString* out = [NSMutableString string];
     NSUInteger i = 0;
     while (i < word.length) {
-        if (!is_han([word characterAtIndex:i])) {
+        unichar c = [word characterAtIndex:i];
+        if (!is_han(c)) {
+            // (a first-tone syllable - no tone mark - then 注音文: a space between - 他ㄚ: ㄊㄚ ㄚ - or it reads as the 注音
+            // of the characters alone; 好ㄉ stays ㄏㄠˇㄉ)
+            unichar last = out.length ? [out characterAtIndex:out.length - 1] : u' ';
+            if (c >= 0x3105 && c <= 0x3129 && i > 0 && is_han([word characterAtIndex:i - 1]) &&
+                [@"\u02CA\u02C7\u02CB\u02D9" rangeOfString:[NSString stringWithCharacters:&last length:1]].location == NSNotFound)
+                [out appendString:@" "];
+            [out appendString:[NSString stringWithCharacters:&c length:1]];
             ++i;
             continue;
         }
         NSUInteger j = i;
         while (j < word.length && is_han([word characterAtIndex:j])) ++j;
         NSString* run = [word substringWithRange:NSMakeRange(i, j - i)];
+        NSMutableArray* syllables = [NSMutableArray array];
         if (NSString* r = reading_of(run)) {
             [syllables addObject:[r stringByReplacingOccurrencesOfString:@"-" withString:@" "]];
         } else {
@@ -260,9 +270,10 @@ inline NSString* word_reading(NSString* word) {
                 [syllables addObject:one];
             }
         }
+        [out appendString:[syllables componentsJoinedByString:@" "]];
         i = j;
     }
-    return [syllables componentsJoinedByString:@" "];
+    return out;
 }
 
 // ---- 個人詞庫: dictionary.json {"words": [["詞", "注音"]...], "shortcuts": [["捷徑", "內容"]...]} ------------------
@@ -315,6 +326,7 @@ inline NSDictionary* config_defaults() {
     static NSDictionary* d = @{
         @"autocorrect" : @NO, @"long_sentence" : @YES, @"lm_context" : @YES, @"lm_model" : @"light",
         @"lm_context_len_plus" : @64, @"lm_context_len_max" : @64, @"punctuation" : @"half", @"space" : @"half",
+        @"punct_follow" : @NO, @"punct_after_zh" : @"full", @"punct_after_en" : @"half", @"punct_after_ja" : @"full",  // (#112)
         @"full_width" : @NO, @"ctrl_full_punct" : @YES, @"symbols_stay_open" : @NO, @"preview" : @"keys_hint",
         @"shift_toggle" : @YES, @"start_mode" : @"mixed", @"completion" : @YES, @"remember_words" : @YES,
         @"forget_words" : @0, @"forget_emails" : @0, @"forget_list" : @[], @"import_memory" : @0, @"lookup" : @YES,

@@ -1,0 +1,21 @@
+# #104 (GitHub Issue #16): ㄉ picked right after 好 is learned with it - 好2 + space reads as 好ㄉ from then on (the space its
+# first tone), 好2 without the space stays a number (the user 2026-11-29); 2 + space offers ㄉ with ↓ (a fresh memory too) and,
+# picked from the bar before the 2, leaves no space; 2 alone offers ㄉ with the first ↓ once picked before; a letter (ㄌ on x) and
+# a punctuation key (ㄝ on ,) the same; 好5 + space (之) reads as 好ㄓ after three picks from the bar (ㄓ is rare). One engine
+# for all lines: the memory carries over.
+cl32{DOWN}5 => 好ㄉ
+cl32{ENTER} => 好2
+cl32 {ENTER} => 好ㄉ
+2 {DOWN}1 => ㄉ
+2 {LEFT}{LEFT}{UP}{ENTER}{ENTER} => ㄉ
+2{DOWN}1 => ㄉ
+cl3x{DOWN}5 => 好ㄌ
+cl3x {ENTER} => 好ㄌ
+cl3x{ENTER} => 好x
+cl3,{LEFT}{UP}{ENTER}{ENTER} => 好ㄝ
+cl3, {ENTER} => 好ㄝ
+cl35 {LEFT}{UP}{ENTER}{ENTER} => 好ㄓ
+cl35 {ENTER} => 好之
+cl35 {LEFT}{UP}{ENTER}{ENTER} => 好ㄓ
+cl35 {LEFT}{UP}{ENTER}{ENTER} => 好ㄓ
+cl35 {ENTER} => 好ㄓ

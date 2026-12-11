@@ -3,6 +3,7 @@ Settings.cs Backend), upstream's settings page shown with mac.js (Windows' only 
 zhuyin and 個人詞庫 (lookup.mm, a port of Lookup.cs). Each in a temporary user folder (--data): the user's own
 folder is never touched. Needs the apps built (make): skipped otherwise.
 """
+import base64
 import json
 import os
 import shutil
@@ -43,6 +44,45 @@ class SettingsTest(Folder):
         self.assertFalse(s["canUpdate"])                     # (no updater: the page leaves its rows out)
         self.assertEqual(self.op("system"), {"ok": False})    # (Windows' own input settings: none here)
 
+    def test_webp_photo(self):
+        # 自訂外觀: a WebP (macOS only: upstream's Windows reads none) is copied in as a PNG, its transparency kept
+        webp = self.file("photo.webp")
+        with open(webp, "wb") as f:  # (3x2, lossless, one pixel half transparent)
+            f.write(base64.b64decode("UklGRiAAAABXRUJQVlA4TBMAAAAvAkAAEA8Q+z//D/yPChMQ0f8IAA=="))
+        r = self.op("pickImage", {"path": webp, "slot": "all"})
+        self.assertEqual((r["file"], r["name"]), ("all.png", "photo.webp"))
+        self.assertTrue(r["url"].startswith("data:image/png;base64,"))
+        with open(os.path.join(self.dir, "appearance", "all.png"), "rb") as f:
+            png = f.read()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(png[16:24], b"\0\0\0\3\0\0\0\2")  # (IHDR: 3 by 2)
+        with open(self.file("nope.webp"), "wb") as f:
+            f.write(b"not a picture")
+        self.assertIn("WebP", self.op("pickImage", {"path": self.file("nope.webp"), "slot": "all"}, ok=False))
+
+    def test_animated_webp_photo(self):
+        # an animated WebP: the input method plays GIF and APNG, so it is copied in as an APNG - its frames, delays
+        # (100, 200, 300 ms) and loop count (0: for ever) kept
+        webp = self.file("moving.webp")
+        with open(webp, "wb") as f:  # (4x3, three frames: red, green, half transparent blue)
+            f.write(base64.b64decode(
+                "UklGRrQAAABXRUJQVlA4WAoAAAASAAAAAwAAAgAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAMAAAIAAGQAAAJWUDhMDwAAAC8DgAAABxD9j/4H"
+                "IqL/AQBBTk1GKAAAAAAAAAAAAAMAAAIAAMgAAABWUDhMDwAAAC8DgAAAB9D/iP4HIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAIAACwBAAJWUDhMDwAAAC8D"
+                "gAAQBxDR/wIGIqL/AQA="))
+        self.assertEqual(self.op("pickImage", {"path": webp, "slot": "cand"})["file"], "cand.png")
+        with open(os.path.join(self.dir, "appearance", "cand.png"), "rb") as f:
+            png = f.read()
+        chunks, at = [], 8
+        while at < len(png):
+            n = int.from_bytes(png[at:at + 4], "big")
+            chunks.append((png[at + 4:at + 8], png[at + 8:at + 8 + n]))
+            at += 12 + n
+        actl = [d for t, d in chunks if t == b"acTL"]
+        self.assertEqual([(int.from_bytes(d[:4], "big"), int.from_bytes(d[4:], "big")) for d in actl], [(3, 0)])
+        delays = [int.from_bytes(d[20:22], "big") * 1000 // (int.from_bytes(d[22:24], "big") or 100)
+                  for t, d in chunks if t == b"fcTL"]
+        self.assertEqual(delays, [100, 200, 300])
+
     def test_settings(self):
         self.assertTrue(self.op("setConfig", {"key": "autocorrect", "value": True})["autocorrect"])
         with open(self.file("config.json"), encoding="utf-8") as f:
@@ -63,8 +103,13 @@ class SettingsTest(Folder):
     def test_dictionary_and_readings(self):
         self.assertEqual(self.op("saveDictionary", {"kind": "words", "rows": [["華碩", "ㄏㄨㄚˊ ㄕㄨㄛˋ"], ["iPhone", ""]]}), 2)
         self.assertEqual(self.op("dictionary"), {"words": [["華碩", "ㄏㄨㄚˊ ㄕㄨㄛˋ"], ["iPhone", ""]], "shortcuts": []})
-        # each run of Chinese as a word, else character by character; "" when one is unknown
-        self.assertEqual(self.op("readings", {"words": ["台灣", "PQC功能", "𠀀"]}), ["ㄊㄞˊ ㄨㄢ", "ㄍㄨㄥ ㄋㄥˊ", ""])
+        # each run of Chinese as a word, else character by character; "" when one is unknown (upstream's
+        # tools/settings_test.cs cases)
+        self.assertEqual(self.op("readings", {"words": ["台灣", "㐀㐁"]}), ["ㄊㄞˊ ㄨㄢ", ""])
+        # the whole word (#104): English, digits, spaces and 注音文 as they are; a space after a first-tone syllable
+        # before 注音文 (else ㄊㄚㄚ reads as 他 alone)
+        self.assertEqual(self.op("readings", {"words": ["PQC功能", "iPhone15手機", "PQC 台灣", "好ㄉ", "AMI新功能", "他ㄚ"]}),
+                         ["PQCㄍㄨㄥ ㄋㄥˊ", "iPhone15ㄕㄡˇ ㄐㄧ", "PQC ㄊㄞˊ ㄨㄢ", "ㄏㄠˇㄉ", "AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ", "ㄊㄚ ㄚ"])
 
     def test_quick_fill(self):
         self.assertEqual(self.op("quickFill")[0], ["sample@example.com", "email"])

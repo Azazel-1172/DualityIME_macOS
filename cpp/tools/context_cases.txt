@@ -20,8 +20,8 @@ ji3ru,3ru,3ru,6cjp xk7{ENTER}Githubw8 cp3vu/4zj6{ENTER} => 我姐姐結婚了Git
 ji3sm3-6rup su06j3njo4{ENTER}{HOME}w8 cp3hj/ au/6{ENTER} => 他很聰明我女兒今年五歲
 # a sentence started and dropped (Esc) right after it, then the caret moved: checked again at the next sentence: 他
 ji3sm3-6rup su06j3njo4{ENTER}y{ESC}{HOME}w8 cp3hj/ au/6{ENTER} => 他很聰明我女兒今年五歲
-# sent, then a lone mark (Ctrl+. : 。) and Enter: after a mark alone no line break is allowed between (any paragraph ending in 。 would pass): the context drops: 他
-ji3sm3-6rup su06j3njo4{ENTER}{^.}{ENTER}w8 cp3hj/ au/6{ENTER} => 我女兒今年五歲。{NL}他很聰明
+# sent, then a lone mark (Ctrl+. : 。, held until Enter since #97) and Enter: after a mark alone no line break is allowed between (any paragraph ending in 。 would pass): the context drops: 他
+ji3sm3-6rup su06j3njo4{ENTER}{^.}{ENTER}{ENTER}w8 cp3hj/ au/6{ENTER} => 我女兒今年五歲。{NL}他很聰明
 # #42: the Chinese after English in the buffer reads the Chinese before it: 辨識成 (each run on its own made 便是成)
 ji356ru, 5k4u;4283cjo41o4Github1u04g4t/6tj/6zj4a87{ENTER} => 我直接這樣打會被Github辨識成重複嗎
 # #42: 能 (s/6) right after Session is zhuyin, not more of the English word (it came out Sessions/6)

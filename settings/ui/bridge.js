@@ -23,7 +23,7 @@ const api = (() => {
 
   // ---- stand-in (browser preview only) ----
   const config = {
-    autocorrect: false, long_sentence: true, lm_context: true, lm_model: "light", lm_context_len_plus: 64, lm_context_len_max: 64, punctuation: "half", space: "half", full_width: false, ctrl_full_punct: true, symbols_stay_open: false,
+    autocorrect: false, long_sentence: true, lm_context: true, lm_model: "light", lm_context_len_plus: 64, lm_context_len_max: 64, punctuation: "half", space: "half", punct_follow: false, punct_after_zh: "full", punct_after_en: "half", punct_after_ja: "full", full_width: false, ctrl_full_punct: true, symbols_stay_open: false,
     preview: "keys_hint", shift_toggle: true, start_mode: "mixed", completion: true, remember_words: true,
     forget_words: 0, forget_emails: 0, forget_list: [], lookup: true, lookup_size: "small", game_keys: true,
     cand_font: "Microsoft JhengHei UI", cand_font_size: 18, cand_per_row: 1,
@@ -69,6 +69,18 @@ const api = (() => {
     // (#83 標點記憶: the mark as typed, what it types now)
     punct: [mem("punct", "「", "『", "「", "『", 3, [11, 26], ""), mem("punct", "，", "、", "，", "、", 2, [11, 25], ""),
       mem("punct", "？", "！", "？", "！", 2, [11, 20], "")],
+    // (#80, a design: the fragments Tab suggests - sent twice or more, newest first)
+    // (#98 - the user 2026-11-30 「另開一個分頁」: a spelling learned across words, used only between the same
+    // characters - 測是 between 時 and 可, one ＿ a character (the user: 「有幾個字_就幾個」); 開頭／結尾 where a text starts or
+    // ends, or English, a digit or a mark is next to it)
+    context: [mem("context", "ㄘㄜˋ-ㄕˋ|時可", "測是", "測是", "ㄘㄜˋ ㄕˋ", 2, [11, 28], "時＿＿可"),
+      mem("context", "ㄑㄩˋ-ㄕˋ|要一", "去試", "去試", "ㄑㄩˋ ㄕˋ", 2, [11, 26], "要＿＿一"),
+      mem("context", "ㄋㄧˇ-ㄏㄠˇ|^$", "你郝", "你郝", "ㄋㄧˇ ㄏㄠˇ", 3, [11, 25], "開頭＿＿結尾")],
+    // (findings #435: as settings.exe gives them - kind zh_fragment, keyed by the reading)
+    tab: [mem("zh_fragment", "ㄓㄠˋ-ㄐㄧㄢˋ-ㄧˋ", "照建議", "照建議", "ㄓㄠˋ ㄐㄧㄢˋ ㄧˋ", 3, [11, 29], ""),
+      mem("zh_fragment", "ㄔㄤˊ-ㄐㄩˋ-ㄒㄩㄢˇ-ㄗˋ", "長句選字", "長句選字", "ㄔㄤˊ ㄐㄩˋ ㄒㄩㄢˇ ㄗˋ", 4, [11, 28], ""),
+      mem("zh_fragment", "ㄕㄣˊ-ㄐㄧㄥ", "神經", "神經", "ㄕㄣˊ ㄐㄧㄥ", 2, [11, 27], ""),
+      mem("zh_fragment", "ㄅㄨˇ-ㄗˋ-ㄊㄧˊ-ㄕˋ", "補字提示", "補字提示", "ㄅㄨˇ ㄗˋ ㄊㄧˊ ㄕˋ", 2, [11, 25], "")],
     // (#36 plan 7: 日文 - 選字學習 and 常打的詞組 in effect, the 日文 tab while 日文輸入 is on)
     ja: [mem("ja_pick", "はし", "箸", "箸", "はし", 1, [11, 26], "選字"),
       mem("ja_phrase", "ありがとう", "ありがとう", "ありがとう", "ありがとう", 5, [11, 26], "常打的詞組"),
@@ -79,8 +91,28 @@ const api = (() => {
   };
   const remembered = () => ({ remembered: memory.picks.length + memory.words.length + memory.keys.length,
     rememberedEmails: memory.emails.length, rememberedSimplified: memory.simplified ? memory.simplified.length : null });
-  const rememberedAll = () => { const r = remembered(); r.remembered += memory.punct.length; return r; };  // (#83)
-  // (#36 plan 7: Settings.cs RememberedCount adds the 日文 rows while 日文輸入 is on - the preview's count leaves them out)
+  // (#83 標點 in the count; #101: 日文's rows apart, as Settings.cs State - the page shows them while 日文輸入 is on)
+  // 自動填入注音's stand-in (Settings.cs Readings reads the IME's dictionary): the whole word - its Chinese characters as 注音,
+// English, digits and 注音文 as they are (the user 2026-11-29: AMI新功能 → AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, 好ㄉ → ㄏㄠˇㄉ); a character
+// the sample does not know: nothing
+const SAMPLE_READINGS = { 台: "ㄊㄞˊ", 灣: "ㄨㄢ", 好: "ㄏㄠˇ", 很: "ㄏㄣˇ", 我: "ㄨㄛˇ", 醬: "ㄐㄧㄤˋ", 新: "ㄒㄧㄣ", 功: "ㄍㄨㄥ",
+  能: "ㄋㄥˊ", 技: "ㄐㄧˋ", 法: "ㄈㄚˇ", 的: "ㄉㄜ˙", 手: "ㄕㄡˇ", 機: "ㄐㄧ" };
+const sampleReading = (w) => {
+  let out = "", han = false;
+  for (const ch of w) {
+    if (/[㐀-鿿豈-﫿]/.test(ch)) {
+      if (!SAMPLE_READINGS[ch]) return "";
+      out += (han ? " " : "") + SAMPLE_READINGS[ch];
+      han = true;
+    } else {
+      // (a first-tone syllable then 注音文: a space between, as settings.exe - 他ㄚ: ㄊㄚ ㄚ, the user 2026-11-29)
+      out += (han && /[ㄅ-ㄩ]/.test(ch) && !/[ˊˇˋ˙]$/.test(out) ? " " : "") + ch;
+      han = false;
+    }
+  }
+  return out;
+};
+const rememberedAll = () => { const r = remembered(); r.remembered += memory.punct.length + memory.tab.length + memory.context.length; r.rememberedJa = memory.ja.length; return r; };
   // 符號鍵盤自訂 (#69): the table as settings.exe keeps it (symbols.json), the built-in pages as engine/symbols.py PAGES
   const BUILTIN_SYMBOL_NAMES = ["一般", "數學", "特殊"];
   const BUILTIN_SYMBOL_KEYS = ["`1234567890-=《》〈〉“”【】（）〔〕＼※＊○●「」『』：；、！？…‥—｛｝，。／",
@@ -100,6 +132,9 @@ const api = (() => {
       case "forgetWords":  // (全部清除: the typing memory, the e-mails when ticked)
         for (const k of ["picks", "words", "keys"]) memory[k] = [];
         memory.punct = [];  // (#83 標點記憶)
+        memory.tab = [];  // (#80, a design)
+        memory.context = [];  // (#98)
+        memory.ja = [];  // (日文's picks and phrases go too, as settings.exe lists none after it - findings #269)
         if (memory.simplified) memory.simplified = [];
         if (args.emails) memory.emails = [];
         return 0;
@@ -146,7 +181,7 @@ const api = (() => {
       case "removeImage": delete images[args.slot + ".png"]; return true;
       case "saveQuickFill": quickFill = args.rows; return args.rows.length;
       case "hotkeys": return { language: "Ctrl+Shift", layout: "Left Alt+Shift" };
-      case "readings": return args.words.map((w) => (w === "台灣" ? "ㄊㄞˊ ㄨㄢ" : ""));
+      case "readings": return args.words.map(sampleReading);
       case "exportBackup": return wait(200, true);
       case "openBackup": return wait(200, { created: "2026-10-27 10:30", memory: 128, words: 3, shortcuts: 2, quickFill: 4, appearance: true,
         photos: 2, symbols: true, config: true });

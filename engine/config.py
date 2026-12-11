@@ -12,6 +12,10 @@ DEFAULTS = {
     "lm_context_len_max": 64,   # ...the same for max
     "punctuation": "half",      # "half": , . ?   "full": ，。？
     "space": "half",            # "half" or "full" (　) when typing a space on its own
+    "punct_follow": False,      # 標點跟著前面的字 (#112): a mark's width by the text before it, not "punctuation":
+    "punct_after_zh": "full",   # ...after Chinese (簡體 and 注音文 too)
+    "punct_after_en": "half",   # ...after English and digits (one joined to them on both sides: half always)
+    "punct_after_ja": "full",   # ...after Japanese (full: its own 、。？！)
     "full_width": False,        # 全形 mode (Shift+Space): letters, digits, marks, spaces all full width
     "ctrl_full_punct": True,    # Ctrl + a punctuation key types its full-width mark (Ctrl+, -> ，); on since 2026-11,
                                 # under a new name so that the ctrl_punct false every saved config.json has is left behind

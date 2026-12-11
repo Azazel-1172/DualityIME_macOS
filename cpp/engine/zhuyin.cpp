@@ -169,8 +169,15 @@ void SyllableTable::set_custom(const std::vector<ustr>& reading_keys) {
     std::vector<ustr> more;
     // only the reading of a word of one character: a syllable only a longer word has (掰掰 ㄅㄞ ㄅㄞ˙)
     // has no character of its own, and came up wherever its keys were typed (197 is ㄅㄞ˙: 有197個)
-    for (const auto& key : reading_keys)
-        if (key.find(U'-') == ustr::npos && !dictionary_toned_.count(key) && well_formed(key)) more.push_back(key);
+    // (one the dictionary has but scores below CUSTOM_SYLLABLE is raised to it too - an obscure one among them: 齁
+    // added, ㄏㄡ at -6.58 - #103; findings #287)
+    for (const auto& key : reading_keys) {
+        auto d = dictionary_toned_.find(key);
+        if (key.find(U'-') == ustr::npos && (d == dictionary_toned_.end() || d->second < CUSTOM_SYLLABLE) &&
+            well_formed(key))
+            more.push_back(key);
+    }
+    lifted_ = std::unordered_set<ustr>(more.begin(), more.end());  // (custom_only, findings #288)
     if (!more.empty() || custom_) {  // (else as the dictionary's already)
         toned_ = dictionary_toned_;
         prefixes_ = dictionary_prefixes_;

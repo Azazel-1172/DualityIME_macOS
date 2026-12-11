@@ -1,0 +1,9 @@
+# End-to-end checks of #113 (char_pick_user.json: 加 picked 5 times as a single character): a character picked often takes
+# a homophone word only when every character it writes otherwise is one the user prefers - 家裡 is not 加里 (里 is no
+# preference; the user's own memory, 2026-12-01: 家裡 typed 加里, 家族 加足), 加油 as before
+#   make e2e E2E=cpp/tools/char_pick_cases.txt
+# e2e-args: -User cpp/tools/char_pick_user.json
+ru8 xu3{ENTER} => 家裡
+ji3y94ru8 xu3{ENTER} => 我在家裡
+ru8 xu3ao6bp6{ENTER} => 家裡沒人
+ru8 u.6{ENTER} => 加油

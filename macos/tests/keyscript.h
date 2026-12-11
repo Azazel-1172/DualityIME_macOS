@@ -10,8 +10,8 @@
 // {RIGHT} {TAB} {SPACE} {HOME} {END} {PGDN} {PGUP} {DEL}, {F6} {F7} {F8} (日文's kana keys), {SHIFT} a Shift tap,
 // {#5} a numpad key, {^,} Ctrl + a key (Shift too if its character needs it), {^,.} Ctrl held over two keys, {^F1}
 // Ctrl + F1 (F1 to F8: ⌘ + the key here, as macOS's input method reads upstream's Ctrl + F1 to F8 - parse_hotkey), {SBACK} Shift+Backspace, {CBACK} Ctrl+Backspace, {SSPACE} Shift+Space, {SLEFT} {SRIGHT} Shift + ← / →
-// (日文's 文節 edge), {WAIT} half a second, {SHOT} {HELD} (nothing here). After each line two Esc, then the field is
-// emptied.
+// (日文's 文節 edge), {WAIT} half a second, {SHOT} {HELD} (nothing here), {PASTE:text} the text put in the clipboard
+// (\n in it: a line break), then ⌘V (upstream: Ctrl+V, #107). After each line two Esc, then the field is emptied.
 // Not on macOS (left out, counted as skipped): lines for a window with no text field ({PAGE} {PLAIN} {NOFOCUS}:
 // macOS sends keys to an input method only in a text field), a password box ({PASSWORD}: macOS turns input
 // methods off there itself), {^^,} (another key held with Ctrl: macOS reports modifiers only) and Windows' keys held
@@ -20,7 +20,8 @@
 // (its name says imm32: the app shows the input method only the text being typed) runs with a field that does
 // not tell what is before the caret, as such apps on macOS.
 // A file's options ("# e2e-args:"): -Config, -User, -Dictionary, -QuickFill, -Symbols, -JaWords <file> - the
-// settings, memory, dictionary, quick fill, symbol keyboard and Japanese dictionary it starts from. Another option stops the file: upstream's e2e.ps1 has it, port it.
+// settings, memory, dictionary, quick fill, symbol keyboard and Japanese dictionary it starts from; -SlowStart F (#92:
+// keys while the engine still loads - slow_start_of). Another option stops the file: upstream's e2e.ps1 has it, port it.
 #pragma once
 #include <dirent.h>
 #include <sys/stat.h>
@@ -144,6 +145,10 @@ inline bool fill_user_dir(const CaseFile& s, const std::string& path, const std:
         {"-Config", "config.json"}, {"-User", "user.json"}, {"-Dictionary", "dictionary.json"},
         {"-QuickFill", "quick_fill.json"}, {"-Symbols", "symbols.json"}, {"-JaWords", "ja_dictionary.json"}};
     for (size_t i = 0; i < s.args.size(); ++i) {
+        if (s.args[i] == "-SlowStart" && i + 1 < s.args.size()) {  // (its number: slow_start_of)
+            ++i;
+            continue;
+        }
         const char* name = nullptr;
         for (auto& [opt, file] : files)
             if (s.args[i] == opt) name = file;
@@ -158,6 +163,16 @@ inline bool fill_user_dir(const CaseFile& s, const std::string& path, const std:
             std::printf("note: %s %s not found\n", s.args[i - 1].c_str(), file.c_str());
     }
     return true;
+}
+
+// -SlowStart F (#92, upstream e2e.ps1: the test engine held to 1/F of one processor, the keys sent 0.1 s after it starts,
+// while it still loads): F, or 0 without it. make e2e loads its engine in the test's own process before the first key -
+// the file runs as any; make live starts the input method in the background (taskpolicy: macOS has no hard CPU cap
+// for one process) and types without waiting for its load
+inline double slow_start_of(const CaseFile& s) {
+    for (size_t i = 0; i + 1 < s.args.size(); ++i)
+        if (s.args[i] == "-SlowStart") return std::atof(s.args[i + 1].c_str());
+    return 0;
 }
 
 // the line can be typed here (not one for a window with no text field, or a password box)
@@ -186,6 +201,8 @@ struct Keyboard {
     virtual void modifiers(bool shift, bool control, double time) = 0;
     virtual void press(const KeyEvent& k, double time) = 0;
     virtual void wait(double seconds) {}  // {WAIT}
+    // {PASTE:...}: the clipboard's text from now (false: no clipboard here - the line is skipped)
+    virtual bool set_clipboard(const std::string& utf8) { return false; }
 };
 
 // what a character key is on a US keyboard: the key, and whether Shift is held for it
@@ -300,6 +317,23 @@ public:
                 } else if (name == "WAIT") {
                     t_ += 0.5;
                     keys_.wait(0.5);
+                } else if (name.rfind("PASTE:", 0) == 0) {
+                    // the text into the clipboard (\n: a line break, as macOS keeps it), then ⌘V
+                    std::string t;
+                    for (size_t k = 6; k < name.size(); ++k) {
+                        if (name[k] == '\\' && k + 1 < name.size() && name[k + 1] == 'n') {
+                            t += '\n';
+                            ++k;
+                        } else {
+                            t += name[k];
+                        }
+                    }
+                    if (!keys_.set_clipboard(t)) return false;
+                    KeyEvent k;
+                    k.ch = U'v';
+                    k.key = 'v';
+                    k.command = true;
+                    press(k);
                 } else if (name == "SHOT" || name == "HELD") {
                 } else {
                     return false;

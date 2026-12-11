@@ -11,6 +11,7 @@
 //   sz_trace --anim <file>: an animated photo as the DLL reads it (#56): "w h frames loops", then "delay_ms sha1" for
 //     each frame (sha1 of its RGBA bytes, see-through pixels 0 0 0 0), or "still" (tests/test_anim_image.py)
 //   sz_trace --anim-at <file> <ms>...: for each time, "frame next_ms" (the frame shown then, the next change or -1)
+//   sz_trace --batch <data dir> <config.json>: evaluation requests as JSON lines on stdin (batch() below, #39)
 // Script lines: characters as typed, {DOWN} {ENTER} ... special keys,
 // {#5} a numpad key, {CAPS} Caps Lock on/off, {UNDO} take back the last commit,
 // {FW} 全形 on/off, {SC} 簡體輸出 on/off (#32), {RESET} focus change, {CL} context lost (#37), {LB} a literal "{".
@@ -196,8 +197,104 @@ static int anim(int argc, char** argv) {
     return 0;
 }
 
+// sz_trace --batch <data dir> <config.json>: the evaluations' C++ side (#39, docs/superpowers/items/39/cpp_eval.py) -
+// requests on stdin, one JSON object a line, a reply line for each; the first line out is {"manifest": ...} (the tier
+// asked, the tier and kind of the model really read: a missing file falls back to light, the caller must check).
+//   {"id": .., "op": "keys", "keys": "su3cl3"}: a fresh in-memory user model and composer, the keys ({NAME} a special
+//     key), then Enter -> {"id": .., "text": what was sent}                    (as items/48/talk_eval.py)
+//   {"id": .., "op": "convert", "readings": ["ㄋㄧˇ", ...]}: convert() with no user model and no context, the tier's
+//     model when 長句選字加強 is on -> {"id": .., "text": .., "segments": [[start, length, phrase], ...]}
+//                                                                               (as items/3/probe_ab.py)
+static int batch(const std::wstring& data_dir, const std::wstring& config_path) {
+    {
+        int n = lmq::default_threads();
+        if (const char* v = std::getenv("DUALITYIME_LM_THREADS"); v && std::atoi(v) > 0) n = std::atoi(v);
+        lmq::set_threads(n);
+    }
+    Resources res = Resources::load(data_dir);
+    Config config(config_path);
+    // the tier and scorer as Composer::tier() / Composer::lm() pick them (private there): light unless plus or max
+    std::string tier = "light";
+    if (const Json& v = config.get("lm_model"); v.is_string() && (v.as_string() == "plus" || v.as_string() == "max"))
+        tier = v.as_string();
+    const LmScorer* scorer = config.flag("long_sentence") && res.lm ? res.lm->get(tier) : nullptr;
+    Json m = Json::object();
+    m["tier"] = Json(tier);
+    m["long_sentence"] = Json(config.flag("long_sentence"));
+    m["model_tier"] = scorer ? Json(scorer->model().tier()) : Json();
+    m["knows_english"] = Json(scorer && scorer->model().knows_english());
+    m["vocab"] = Json::integer(scorer ? scorer->model().vocab() : 0);
+    m["context_max"] = Json::integer(scorer ? scorer->model().context_max() : 0);
+    Json head = Json::object();
+    head["manifest"] = std::move(m);
+    std::string out = head.dump() + "\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        bool ok = false;
+        Json req = Json::parse(line, &ok);
+        Json reply = Json::object();
+        const Json* id = ok ? req.get("id") : nullptr;
+        reply["id"] = id ? *id : Json();
+        const Json* op = ok ? req.get("op") : nullptr;
+        try {
+            if (op && op->is_string() && op->as_string() == "keys") {
+                const Json* keys = req.get("keys");
+                std::string k = keys && keys->is_string() ? keys->as_string() : std::string();
+                UserModel user(L"", [] { return 20000; });
+                Composer c(*res.table, *res.lexicon, res.english, user, res.bigram.get(), config, res.lm.get());
+                ustr sent;
+                for (size_t i = 0; i < k.size();) {
+                    if (k[i] == '{' && k.find('}', i) != std::string::npos) {
+                        size_t close = k.find('}', i);
+                        c.key(std::nullopt, k.substr(i + 1, close - i - 1));
+                        i = close + 1;
+                    } else {
+                        size_t len = 1;  // one UTF-8 character
+                        while (i + len < k.size() && (static_cast<unsigned char>(k[i + len]) & 0xC0) == 0x80) ++len;
+                        c.key(from_utf8(k.substr(i, len))[0], "", false);
+                        i += len;
+                    }
+                    sent += c.commit;
+                }
+                c.key(std::nullopt, "ENTER");
+                sent += c.commit;
+                reply["text"] = Json(to_utf8(sent));
+            } else if (op && op->is_string() && op->as_string() == "convert") {
+                std::vector<ustr> readings;
+                if (const Json* r = req.get("readings"); r && r->is_array())
+                    for (const Json& s : r->items()) readings.push_back(from_utf8(s.is_string() ? s.as_string() : ""));
+                std::vector<Segment> segs = convert(readings, *res.lexicon, nullptr, {}, res.bigram.get(), std::nullopt, scorer);
+                ustr text;
+                Json list = Json::array();
+                for (const Segment& s : segs) {
+                    text += s.phrase;
+                    Json one = Json::array();
+                    one.push(Json::integer(s.start));
+                    one.push(Json::integer(s.length));
+                    one.push(Json(to_utf8(s.phrase)));
+                    list.push(std::move(one));
+                }
+                reply["text"] = Json(to_utf8(text));
+                reply["segments"] = std::move(list);
+            } else {
+                reply["error"] = Json(ok ? "unknown op" : "bad json");
+            }
+        } catch (const std::exception& e) {  // (reported, not hidden: the engine must never throw)
+            reply["error"] = Json(std::string("exception: ") + e.what());
+        }
+        out = reply.dump() + "\n";
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    }
+    std::fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--lm-check") return lm_check(argv[2], argv[3]);
+    if (argc == 4 && std::string(argv[1]) == "--batch") return batch(widen(argv[2]), widen(argv[3]));
     if ((argc == 3 && std::string(argv[1]) == "--anim") || (argc >= 3 && std::string(argv[1]) == "--anim-at"))
         return anim(argc, argv);
     if (argc == 2 && std::string(argv[1]) == "--frames") {
@@ -302,6 +399,11 @@ int main(int argc, char** argv) {
                 else if (name == "RESET") c.reset();
                 else if (name == "CL") c.context_lost();  // (接續前文選字's context dropped, #37)
                 else if (name == "LB") extra = c.key(U'{', "", caps) ? "1" : "0";
+                else if (name.rfind("PASTE:", 0) == 0) {  // Ctrl+V while typing (#107): \\n in the text is \\r\\n
+                    std::string t = name.substr(6);
+                    for (size_t k = t.find("\\n"); k != std::string::npos; k = t.find("\\n", k + 2)) t.replace(k, 2, "\r\n");
+                    extra = c.paste(from_utf8(t)) ? "1" : "0";
+                }
                 else if (name[0] == '#') extra = c.type_literal(static_cast<char32_t>(name[1])) ? "1" : "0";
                 else if (name[0] == '^') extra = c.type_full_punct(static_cast<char32_t>(name[1])) ? "1" : "0";
                 else extra = c.key(std::nullopt, name) ? "1" : "0";
@@ -314,7 +416,7 @@ int main(int argc, char** argv) {
                 i += len;
             }
             if (timing) times.push_back({ms_since(t0), line_no, ++key_no});
-            c.warm();  // (as engine_main after each reply, outside the time; compare.py: it changes no output)
+            c.after_reply();  // (as engine_main after each reply, outside the time: #80's file written, then warm)
             out += state(c, extra) + "\n";
           } catch (const std::exception& e) {  // (shown, not hidden: the engine must never throw)
             std::fprintf(stderr, "exception \"%s\" in line \"%s\" at key %zu; raw before: \"%s\"\n", e.what(),
@@ -329,7 +431,7 @@ int main(int argc, char** argv) {
             Clock::time_point t0 = Clock::now();
             c.key(std::nullopt, "ENTER");
             if (timing) times.push_back({ms_since(t0), line_no, ++key_no});
-            c.warm();
+            c.after_reply();
             out += state(c, "end") + "\n";
         }
     }

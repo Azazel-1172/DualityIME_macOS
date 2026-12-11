@@ -40,6 +40,7 @@ MAGIC = b"DLM1"
 VERSION = 1
 FILE_NAME = "lm.bin"
 TIER_FILES = {"light": FILE_NAME, "plus": "lm_plus.bin", "max": "lm_max.bin"}  # 選字模型 (#41): the file of each tier
+DEFAULT_TIER_FILES = dict(TIER_FILES)  # (a tool may point a tier at its own file; load() then loads it strictly)
 EN_MARK = "\ue000"  # (#41) one English or letters-and-digits run in a context, for a model that knows English
 HEADER = ("version", "q", "mul_shift", "vocab", "emb", "hidden", "layers", "act_range", "exp_range", "log_bits")
 INT8 = ("emb_q", "w_ih_q", "w_hh_q", "proj_q")   # (names without a layer number end the same)
@@ -89,6 +90,7 @@ def act(table, x):
 
 class CharLM:
     knows_english = False   # (#41: a version 2 model, engine/lm_next.py, reads EN_MARK; this one never sees it)
+    knows_boundaries = False  # (#48: a version 2 model whose vocabulary ends with the two marks reads them)
     lm_weight = None        # (...and brings its own weight and order thresholds; this one has the engine's)
     order_thresholds = None
     context_max = None      # (...and the context it was made for: the engine reads no more, #41)
@@ -210,22 +212,49 @@ class CharLM:
 
 
 def load(data_dir=DATA_DIR, tier="light"):
-    """The language model of a tier (TIER_FILES) in data_dir, or None (no file, wrong format, no numpy). Never raises."""
+    """The language model of a tier (TIER_FILES) in data_dir, or None (no file, wrong format, no numpy). Never raises -
+    except for a tier a tool pointed at a file of its own (TIER_FILES changed from DEFAULT_TIER_FILES): that file loads
+    strictly, a refusal raises, so a probe never measures light's model in its place without a word (findings #486,
+    2026-12-04: six probes set TIER_FILES to a version 2 file and would have run light's)."""
+    name = TIER_FILES.get(tier, FILE_NAME)
+    path = os.path.join(data_dir or DATA_DIR, name)
+    if tier in TIER_FILES and name != DEFAULT_TIER_FILES.get(tier):
+        return load_file(path, tier)
     try:
-        path = os.path.join(data_dir or DATA_DIR, TIER_FILES.get(tier, FILE_NAME))
         if not os.path.isfile(path):
             return None
-        with open(path, "rb") as f:
-            magic = f.read(4)
-        if magic == b"DLM2":  # (#41: the next student, engine/lm_next.py)
-            from .lm_next import NextLM
-            model = NextLM(path)
-        else:
-            model = CharLM(path)
-        model.tier = tier if tier in TIER_FILES else "light"  # (the tier it was read for: composer.REFINE)
-        return model
+        return load_file(path, tier if tier in TIER_FILES else "light")
     except Exception:
         return None
+
+
+def load_file(path, tier):
+    """The model in path read as load() reads it, for the tier it will run as (composer's _refine and #24's REFINE_ZAI
+    read their parameters by it) - the one way a tool or probe puts a model file into the engine. Raises when it cannot
+    (no such tier, no file, wrong format, no numpy) instead of giving None: a measurement must not run without its model
+    or under another tier's parameters (2026-12-04: a probe built NextLM(path) itself and ran a day of plus measurements
+    with light's refine parameters; 2026-11-03: without numpy the engine ran without its model)."""
+    if tier not in TIER_FILES:
+        raise ValueError(f"no tier {tier!r}: one of {', '.join(TIER_FILES)}")
+    with open(path, "rb") as f:
+        magic = f.read(4)
+    if magic == b"DLM2":  # (#41: the next student, engine/lm_next.py)
+        from .lm_next import NextLM
+        model = NextLM(path)
+        # (the tier the file records must be the one it runs as - 2026-12-04, the user: 「用強規則幫你也是好事」; a version
+        # 2 file records none and is refused too, until stamped; the engine's load() then has no model for the tier,
+        # as when its file is missing)
+        if model.file_tier is None:
+            raise ValueError(f"{path}: records no tier (a version 2 file): give it its tier with "
+                             f"py -3 tools/lm/next/stamp_tier.py <file> plus|max")
+        if model.file_tier != tier:
+            raise ValueError(f"{path}: made for {model.file_tier}, asked to run as {tier}")
+    else:
+        if tier != "light":  # (the version 1 model is light's alone)
+            raise ValueError(f"{path}: a version 1 model (light's), asked to run as {tier}")
+        model = CharLM(path)
+    model.tier = tier  # (the tier it was read for: composer.REFINE / REFINE_ZAI)
+    return model
 
 
 LM_STATES_KEPT = 3000  # states (and scored syllables) kept across keys, then all dropped but the start

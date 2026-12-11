@@ -1,0 +1,18 @@
+# End-to-end checks of #98 (a spelling picked across a word kept with the characters beside it, context.json; the user
+# 2026-11-30: E3): 是 picked twice in 你當時測試可以的嗎 makes 測是 there only - beta測試... still 測試 (3.3.1 learned
+# 測是 everywhere and wrote beta測是...); 試 picked back forgets it. 霆 of a name picked in two different neighbours
+# stays there (聽說陳冠廷來了 unchanged); picked in a third, 冠霆 is a word everywhere. One engine for all lines: the
+# memory carries over.
+#   make e2e E2E=cpp/tools/context_memory_cases.txt
+su32; g6hk4g4dk3u32k7a87{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}1{ENTER} => 你當時測是可以的嗎
+su32; g6hk4g4dk3u32k7a87{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}1{ENTER} => 你當時測是可以的嗎
+su32; g6hk4g4dk3u32k7a87{ENTER} => 你當時測是可以的嗎
+betahk4g4ru3ek71031p3c.4h96cjo41u04jo65/4g4103{ENTER} => beta測試幾個版本後才會變為正式版
+su32; g6hk4g4dk3u32k7a87{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER} => 你當時測試可以的嗎
+su32; g6hk4g4dk3u32k7a87{ENTER} => 你當時測試可以的嗎
+ji35l3tp6ej04wu/6{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}6{ENTER} => 我找陳冠霆
+tp6ej04wu/6gji cl3{HOME}{RIGHT}{RIGHT}{DOWN}1{ENTER} => 陳冠霆說好
+wu/ gji tp6ej04wu/6x96xk7{ENTER} => 聽說陳冠廷來了
+fu/3jp4tp6ej04wu/6y94a87{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}3{ENTER} => 請問陳冠霆在嗎
+wu/ gji tp6ej04wu/6x96xk7{ENTER} => 聽說陳冠霆來了
+tp6ej04wu/6{ENTER} => 陳冠霆

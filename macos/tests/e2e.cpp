@@ -58,6 +58,11 @@ struct Field : ImeClient {
         return true;
     }
     bool in_terminal() override { return false; }
+    std::u16string clipboard;  // {PASTE:...}
+    bool clipboard_text(std::u16string& out) override {
+        out = clipboard;
+        return !out.empty();
+    }
 
     static bool low(char16_t c) { return c >= 0xDC00 && c < 0xE000; }
     // a key the input method left to the app
@@ -120,7 +125,15 @@ struct FieldKeys : Keyboard {
     FieldKeys(Frontend& f, Field& d) : fe(f), field(d) {}
     void modifiers(bool shift, bool control, double time) override { fe.modifiers(shift, control, false, false, time); }
     void press(const KeyEvent& k, double) override {
-        if (!fe.key_down(k)) field.app_key(k);
+        if (fe.key_down(k)) return;
+        if (k.command && k.key == 'v' && !k.shift && !k.option && !k.control)
+            field.insert(field.clipboard);  // (⌘V the app's: a plain box pastes at the caret)
+        else
+            field.app_key(k);
+    }
+    bool set_clipboard(const std::string& t) override {
+        field.clipboard = utf16(t);
+        return true;
     }
 };
 

@@ -59,17 +59,20 @@ make uninstall
 - **↑ 替換列**：游標移到某個字前面按 ↑（在句尾就是最後一個字），文字上方出現一排其他寫法，← → 選、Return 確定、Esc 關掉\
   例如「好」（`cl3`）可以換成 `ㄏㄠˇ`（注音文）、`c襖`（前面照打、後面轉中文）、`cl3`（照原本按鍵）
 - **逐字編輯**：← → 在中文一次移一個字，在英文、數字一次移一個鍵；Delete（⌫）／Fn＋Delete 刪游標前／後，中間打字會插入；Control＋Delete 刪掉游標前面連著的英文、數字與標點，刪到中文為止（吃python → 吃）
-- **換標點**：游標移到標點前面按 ↓，換成同一類的標點（逗號換頓號、句號換驚嘆號），全形換全形、半形換半形，括號成對一起換；同一個標點換成另一個兩次之後，之後打那個標點就直接出現換過的
+- **⌘V 貼上**：打字打到一半時按 ⌘V，剪貼簿的文字插在游標的位置（Windows 版是 Ctrl＋V）；多行文字貼在終端機（Terminal、VS Code）時照舊交給終端機
+- **換標點**：剛打完標點直接按 ↓，或游標移到標點前面按 ↓，換成同一類的標點（逗號換頓號、句號換驚嘆號），全形換全形、半形換半形，括號成對一起換；同一個標點換成另一個兩次之後，之後打那個標點就直接出現換過的
 
 ### 數字、注音
 
 - 不是注音的數字（`2026`、`100`）一定是數字；剛好也是注音的看有沒有打聲調：`18` 加空白是「八」，沒打聲調直接按 Return 就是數字
 - 數字鍵盤打的一律是數字
 - 注音順序不限：`us3` 和 `su3` 都是「你」；還沒打聲調的注音按 ↓，最後一個候選字是注音符號本身
+- 在中文後面選過的注音文會記住（`cl32` 選 ㄉ 成「好ㄉ」，之後打 `cl32` 加空白就直接打出）；常見的選一次就記住，少見的要選三次
 
 ### Tab 智慧補字
 
 文字後面會用小框顯示最可能的**下一個字**（打「台」顯示「灣」），按 Tab（或在句尾按 →）採用\
+你常打的先提示：送出過兩次的中文搭配（打過兩次「照建議」，打到「照建」就提示「議」）；打了左括號按 Tab 補上右括號\
 英文字、記住的英文字和 e-mail 會顯示還沒打的部分：常見的英文字（約 7 萬字）沒打過也會提示，打 `accel` 顯示 `eration`
 
 ## 日文
@@ -95,10 +98,11 @@ make uninstall
 - **純英文模式**：單按一下 Shift 切換，再按一下切回中英混打（游標旁會短暫顯示「中」「英」）
 - **全形模式**：`Shift + 空白鍵` 切換
 - **簡體輸出**：注音照打，送出簡體字（在輸入選單切換；設定頁開「繁簡切換快捷鍵」後按 `⌘ + F1`）
-- **Control＋標點打全形**：中英混打時按住 Control 再按 `, . ; ? [` 這類標點鍵，打出 `，。；？「`
+- **標點跟著前面的字**（設定視窗「打字」頁，預設關閉）：中文後面的標點打成全形（`你好，`）、英文和數字後面打成半形（`hello,`），兩邊可以各自選；夾在英文數字中間的（`3.14`、`a@b.com`）一律半形
+- **Control＋標點打全形**：中英混打時按住 Control 再按 `, . ; ? [` 這類標點鍵，打出 `，。；？「`；`Control + 1`、`6`、`9`、`0` 打出 `！……（）`
 - **注音自動校正**、**長句選字加強**、**參考剛送出的字**、**選字模型**（輕量／加強／最強）：與 Windows 版相同，在輸入選單開關
-- **自訂外觀**（設定視窗「外觀」頁）：輸入法的視窗換成自己的顏色或照片，照片也可以用會動的 GIF、APNG；預設跟著 macOS 的淺色／深色模式，選取顏色用系統的強調色
-- **記憶清單**：設定視窗「補字與記憶」頁列出目前會影響打字的記憶（選字、英文字、Email、按鍵、標點、日文、簡體模式），可以搜尋、勾選刪除
+- **自訂外觀**（設定視窗「外觀」頁）：輸入法的視窗換成自己的顏色或照片，照片可以用 JPG、PNG、GIF、WebP，會動的 GIF、APNG、WebP 也會動（太大的動圖縮小照樣用）；預設跟著 macOS 的淺色／深色模式，選取顏色用系統的強調色
+- **記憶清單**：設定視窗「補字與記憶」頁列出目前會影響打字的記憶（選字、前後文、英文字、Email、按鍵、標點、補字、日文、簡體模式），可以搜尋、勾選刪除
 
 ### 設定
 
@@ -194,4 +198,5 @@ Windows 才有的功能（遊戲中 Shift 交給遊戲、設為預設輸入法�
 - 英文字表：[google-10000-english](https://github.com/first20hours/google-10000-english)（僅供個人、教育用途），另外補上一般字表沒有的電腦用語
 - 英文補字字表（`data/english_complete.txt`）：[ESDB](https://github.com/en-wl/wordlist) 的字，依 [Google Books Ngram](https://github.com/hackerb9/gwordlist)（CC BY 3.0）與 [FrequencyWords](https://github.com/hermitdave/FrequencyWords)（CC BY-SA 4.0）的字頻排序，並參考 [LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)（CC BY 4.0）去掉不雅字；CC BY-SA 4.0 授權（見 `data/LICENSE-english-complete.txt`）
 - 日文辭典、詞類連接成本、文節規則與羅馬字表（`data/ja_*`）：[Mozc](https://github.com/google/mozc)（見 `data/LICENSE-Mozc.txt`）；另外加入 [SudachiDict](https://github.com/WorksApplications/SudachiDict) 的名詞（Apache-2.0，見 `data/LICENSE-SudachiDict.txt` 與 `data/LEGAL-SudachiDict.txt`）與[日文維基百科](https://ja.wikipedia.org/)條目名稱（CC BY-SA 4.0）
+- 破音字的替代讀音（`data/standin_readings.txt`，例如「那」唸 ㄋㄚˇ 時同「哪」）：中華民國教育部（Ministry of Education, R.O.C.）。《重編國語辭典修訂本》（版本編號：2015_20260929）網址：http://dict.revised.moe.edu.tw/（創用 CC 姓名標示－禁止改作 3.0 臺灣版，使用說明全文見 `data/LICENSE-MOE-dict.txt`）
 - 兩儀輸入法原始碼：[kenny824319/DualityIME](https://github.com/kenny824319/DualityIME)

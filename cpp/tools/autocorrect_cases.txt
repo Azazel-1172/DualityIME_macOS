@@ -75,3 +75,24 @@ v3.2 {ENTER} => v3.2
 # character is the model's guess with nothing before it (this box types through the IMM32 layer, where what was sent
 # can't be read: context_imm32_cases.txt): 理 (both engines; after v3.2 read before it, 裡)
 si3xi3{ENTER} => 你理
+# #115 (the user 2026-12-02): a key next to one of a syllable's pressed with it is left out - the x by the c of ㄏ before
+# or after it; a digit is not (有4個: a tone key is one). 2026-12-03, the gate the user chose (consult #115): x before a
+# whole syllable left out only where it makes a word with the syllable before (大x海 is 大海, 我x老師 stays), letters
+# typed on purpose kept (看a片, 我是b型), no reading out of order (我lp你); round five: a key next to the right one
+# before a key left out not guessed (我g學, 我ai學 - aiv read ㄇㄛ typed 我摸魚), none right after English typed on;
+# the user's choice 2026-12-03 (c_en): two letters in the English list before a syllable never guessed (我uil4), others
+# only where what is left makes a word (我ai以 stays)
+su3xcl3{ENTER} => 你好
+su3cxl3{ENTER} => 你好
+su3ckl3{ENTER} => 你好
+ji3xcl3g {ENTER} => 我x老師
+284xc93{ENTER} => 大海
+d04aqu04{ENTER} => 看a片
+ji3g4bvu/6{ENTER} => 我是b型
+ji3lpsu3{ENTER} => 我lp你
+ji3gvm,6{ENTER} => 我g學
+ji3aivm,6{ENTER} => 我ai學
+testckl3su3cl3{ENTER} => testckl3你好
+ji3uil4{ENTER} => 我uil4
+ji3aiu3{ENTER} => 我ai以
+u.34ek7{ENTER} => 有4個

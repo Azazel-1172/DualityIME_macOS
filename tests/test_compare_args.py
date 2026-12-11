@@ -35,5 +35,24 @@ class CompareArgsTest(unittest.TestCase):
         self.assertEqual((a["cases"], a["count"], a["seed"], a["only"]), (len(compare.CASES), 2000, 1, 3))
 
 
+class CompareTimeTest(unittest.TestCase):
+    """#95: each setting's run prints its engines' time before the "same:" line, main_jobs reads it back and prints
+    a table, the slowest first; the "same:" line stays the last."""
+
+    def test_a_setting_line_reads_back(self):
+        line = compare.time_line(5, 1234.56, 78.9)
+        self.assertEqual(compare.read_time(["x", line, "same: 1 cases, 2 keys"]), (1234.6, 78.9))
+
+    def test_no_time_line_is_none(self):
+        self.assertIsNone(compare.read_time(["same: 1 cases, 2 keys, 1 settings, 0 photo frames"]))
+
+    def test_the_table_puts_the_slowest_first(self):
+        table = compare.time_table([(0, 10.0, (6.0, 3.0)), (1, 99.0, (90.0, 8.0)), (2, 50.0, None)],
+                                   [{"a": 1}, {"b": 2}, {"c": 3}]).splitlines()
+        self.assertEqual([int(r.split()[0]) for r in table[1:]], [1, 2, 0])
+        self.assertIn("python     90.0 s", table[1])
+        self.assertIn("?", table[2])
+
+
 if __name__ == "__main__":
     unittest.main()

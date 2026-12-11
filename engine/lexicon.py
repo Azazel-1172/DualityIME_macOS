@@ -55,6 +55,10 @@ def _name_units(syls, written):
     return units
 
 
+UNRANKED = -6.79   # (a single character's score at or below this: the source gave that reading no rank - POLY_DEFAULT)
+RARE_SHARE = 0.1   # (#106: an unranked reading under this share of its character's words is shared out in pairs too)
+
+
 class Lexicon:
     def __init__(self, path=None):
         path = path or os.path.join(DATA_DIR, "lexicon.txt")
@@ -68,9 +72,13 @@ class Lexicon:
             lst.sort(key=lambda x: -x[1])
             for p, s in lst:
                 mass[p] = mass.get(p, 0.0) + 10 ** s
-        # phrase -> log10 of the total over all its readings, so a reading's
-        # share of the phrase is 10 ** (score - reading_mass[phrase])
+        # phrase -> log10 of the total over all its readings, so a reading's share of the phrase is
+        # 10 ** (score - reading_mass[phrase]). (#106 tried counting readings apart only by the neutral tone once - 吧
+        # ㄅㄚ / ㄅㄚ˙ - for the share of every minor reading in pairs; with the share only for stand-in and rare readings
+        # it is not needed, and it left 你老嗎 as typed under 注音自動校正 and wrote 吧 for 18 alone: dropped 2026-11-30)
         self.reading_mass = {p: math.log10(m) for p, m in mass.items()}
+        # (reading, phrase) whose pair term carries the reading's share of the phrase too (#106, composer._edge)
+        self.shared_readings = self._shared_readings(os.path.join(os.path.dirname(path), "standin_readings.txt"))
         self._by_start = None  # first reading -> phrases of 2+ syllables, see completions()
         self._by_toneless = None  # readings without tones -> reading keys, see reads_with_other_tones()
         self._with_char = None  # character -> [(reading, word of 2+ characters with it)], see variant_share()
@@ -99,6 +107,46 @@ class Lexicon:
         # 簡體輸出 (#32): OpenCC's tables (data/opencc next to the dictionary)
         from engine.script import Script
         self.script = Script.load(os.path.dirname(path))
+
+    def _shared_readings(self, standin_path):
+        """(reading, phrase) entries whose pair term carries the reading's share of the phrase too (#106, the user
+        2026-11-29 「罕用 <10%」): P(phrase | prev) counts the phrase however it was read, so 是 + ㄋㄚˇ got all of 是那
+        (哪 meant), 看 + ㄧㄡˋ all of 看有, 剛剛 + ㄉㄧˋ all of 剛剛的. Those of standin_readings.txt next to the dictionary
+        (a character read so as another's stand-in, from the MOE dictionary: 那 ㄋㄚˇ for 哪) with every word reading a
+        character so, and a single character's unranked reading (UNRANKED) that under RARE_SHARE of the weight of its
+        words of 2+ characters reads so, or that has no such words (有 ㄧㄡˋ none, 的 ㄉㄧˋ 6%). Not 得 ㄉㄜ˙ (36%): a
+        reading people use, and the pair (修得) already tells it - sharing it out wrote 修的 (the evaluations of
+        docs/superpowers/items/106)."""
+        stand_ins = set()
+        if os.path.isfile(standin_path):
+            with open(standin_path, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\r\n").split("\t")
+                    if not line.startswith("#") and len(parts) >= 2 and parts[0] and parts[1]:
+                        stand_ins.add((parts[0], parts[1]))
+        out, words = set(), {}
+        for r, lst in self.entries.items():
+            syls = r.split("-")
+            for p, s in lst:
+                if len(p) != len(syls):
+                    continue
+                if stand_ins and any((ch, y) in stand_ins for ch, y in zip(p, syls)):
+                    out.add((r, p))
+                if len(p) > 1:
+                    for ch, y in zip(p, syls):
+                        w = words.setdefault(ch, {})
+                        w[y] = w.get(y, 0.0) + 10 ** s
+        for r, lst in self.entries.items():
+            if "-" in r:
+                continue
+            for p, s in lst:
+                if len(p) != 1 or s > UNRANKED:
+                    continue
+                w = words.get(p, {})
+                total = sum(w.values())
+                if total <= 0 or w.get(r, 0.0) / total < RARE_SHARE:
+                    out.add((r, p))
+        return out
 
     def add_after_english(self, lines):
         """Lines of after_english.txt: "word<TAB>reading<TAB>character", # a comment; whatever is broken is left out."""
@@ -231,6 +279,15 @@ class Lexicon:
             return False
         return all(self.has([syl], ch) for ch, syl in zip(phrase, readings))
 
+    def other_tone_shares(self, readings):
+        """A word the dictionary reads as these syllables with other tones (as reads_with_other_tones looks) with a
+        character whose syllable here is a reading #106 shares (shared_readings): 多汁, ㄉㄨㄛ-ㄓ, for ㄉㄨㄛˊ ㄓ - 多 typed
+        ㄉㄨㄛˊ is rare. A pick then looks for its other-tone words in a guess without the share (Composer._keep_before)."""
+        if len(readings) < 2 or not self.shared_readings:
+            return False
+        return any(len(p) == len(readings) and any((syl, ch) in self.shared_readings for ch, syl in zip(p, readings))
+                   for r in self._other_tones(readings) for p, _ in self.entries[r])
+
     def other_tones_words(self, readings):
         """[(reading key, word)] the dictionary reads as these syllables with the tone of one of them
         other (教育部 against the dictionary: (ㄆㄧˇ-ㄆㄟˋ, 匹配) for ㄆㄧ ㄆㄟˋ; not 比分 ㄅㄧˇ ㄈㄣ for
@@ -339,6 +396,71 @@ def is_custom_english(word):
     return 0 < len(word) <= 32 and word[0].isascii() and word[0].isalpha() and _alnum(word[-1]) and \
         all(_alnum(ch) or ch in "-'" for ch in word) and \
         all(_alnum(word[i - 1]) and _alnum(word[i + 1]) for i, ch in enumerate(word) if ch in "-'")
+
+
+def custom_zhuyin_word(word):
+    """#104: a word of 自訂詞彙 of Chinese characters (1 to MAX_PHRASE_LEN) followed by 注音文 of 1 to 4 symbols (好ㄉ, 很好ㄉ,
+    好ㄅㄨㄚ: the user 2026-11-29): (characters, symbols), else None. Its 注音 is of the characters alone."""
+    han = 0
+    while han < len(word) and _is_han(word[han]):
+        han += 1
+    syms = word[han:]
+    if not 0 < han <= MAX_PHRASE_LEN or not 0 < len(syms) <= 4 or not all("\u3105" <= ch <= "\u3129" for ch in syms):
+        return None
+    return word[:han], syms
+
+
+def syllable_shape_ok(syl):
+    """A 注音 syllable's shape (findings #354): an initial, a medial and a final, each at most once and in that order, with
+    its tone mark; an initial alone only ㄓ to ㄙ (知 吃 詩 日 資 雌 思). ㄊㄚㄚ (two finals) or ㄊ alone is none."""
+    s = "".join(ch for ch in syl if ch not in TONE_MARKS)
+    k = 0
+    initial = k < len(s) and "\u3105" <= s[k] <= "\u3119"
+    k += initial
+    medial = k < len(s) and "\u3127" <= s[k] <= "\u3129"
+    k += medial
+    final = k < len(s) and "\u311a" <= s[k] <= "\u3126"
+    k += final
+    return k == len(s) > 0 and (medial or final or "\u3113" <= s[0] <= "\u3119")
+
+
+def custom_han_reading(word, reading):
+    """#104 (the user 2026-11-29): the 注音 of a word's Chinese characters, written for the whole word - its English,
+    digits, spaces and 注音文 as they are where they stand (AMI新功能: AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ, 好ㄉ: ㄏㄠˇㄉ) - or for its Chinese
+    characters alone, as before (then as it is): those parts taken out, each run of Chinese characters' 注音 joined by
+    spaces. As the settings page's hanReading: each run the shortest that lets the rest match, spaces around free. Only
+    注音 symbols, as many syllables as the word has Chinese characters: the characters alone, as written (findings #348:
+    他ㄚ written ㄊㄚ; 自動填入注音 puts a space after a first-tone syllable before 注音文 - ㄊㄚ ㄚ, the user 2026-11-29)."""
+    key = reading_key(reading)
+    if key and len(key.split("-")) == sum(1 for ch in word if _is_han(ch)) and \
+            all("\u3105" <= ch <= "\u3129" or ch in TONE_MARKS or ch in "ˉ-" or ch.isspace() for ch in reading) and \
+            all(syllable_shape_ok(s) for s in key.split("-")):  # (ㄊㄚㄚ for 他ㄚ: the whole word, findings #354)
+        return reading
+    parts = []
+    for ch in word:
+        han = _is_han(ch)
+        if parts and parts[-1][0] == han:
+            parts[-1][1] += ch
+        else:
+            parts.append([han, ch])
+    groups = []
+
+    def match(i, r):
+        if i == len(parts):
+            return reading[r:].strip() == ""
+        han, text = parts[i]
+        if han:
+            for end in range(r + 1, len(reading) + 1):
+                groups.append(reading[r:end])
+                if match(i + 1, end):
+                    return True
+                groups.pop()
+            return False
+        lit = text.strip()
+        while r < len(reading) and reading[r].isspace():
+            r += 1
+        return reading.startswith(lit, r) and match(i + 1, r + len(lit))
+    return " ".join(g.strip() for g in groups) if match(0, 0) else reading
 
 
 def is_custom_mixed(word):
@@ -784,6 +906,92 @@ class JaPhraseMemory(PunctMemory):
         return out
 
 
+class ZhFragmentMemory(PunctMemory):
+    """#80 中文的補字提示記住常打的搭配 (the user 2026-11-29): the Chinese the user sends, 2-4 characters at a time - keys
+    the readings ("ㄓㄠˋ-ㄐㄧㄢˋ-ㄧˋ"), choices how they were written ("照建議"); one sent MIN_USES times, more than every
+    other way of writing them, is what Tab suggests ahead of the dictionary (照 then 建, 議). A character picked away
+    forgets the fragments it was sent in (改了就忘). Fading and the renewal of one used as remembered as the other
+    memories (#78). zh_fragments.json next to user.json, a file of its own, in PunctMemory's layout."""
+
+    KEEP = 20000  # (a sentence of n syllables is up to 3n fragments: more than 日文's phrases)
+    MIN_USES = CORRECTION_MIN_USES
+
+    def __init__(self, path=None, today=_today):
+        super().__init__(path, today)
+        self._by_first = (None, {})  # ((version, size), {first reading: [keys]}) for starting()
+        self._unsaved = False  # (save_later: what a send learned, not written yet)
+
+    def save(self):
+        self._unsaved = False
+        super().save()
+
+    def save_later(self):
+        """What a send learned, written by flush - after the engine replied to the key (Composer.after_reply): a whole
+        file of 20,000 fragments took 54 ms in the C++ engine, not to be waited for. save() writes at once."""
+        self._unsaved = True
+
+    def flush(self):
+        if self._unsaved:
+            self.save()
+
+    def learn(self, reading, surface):
+        """A fragment sent: one more send of it - or, in effect already and sent so, used (#78: renewed, not counted
+        up). Returns what changed, for restore."""
+        if self.choice(reading) == surface:
+            return self.touch(reading, surface)
+        return self.record(reading, surface)
+
+    def starting(self, readings, chars):
+        """[(text, its readings, faded count)] of the fragments in effect whose readings start with these and are
+        longer, written starting with chars."""
+        self._load()
+        stamp = (self.version, len(self.picks))
+        if self._by_first[0] != stamp:
+            index = {}
+            for key in self.picks:
+                index.setdefault(key.split("-", 1)[0], []).append(key)
+            self._by_first = (stamp, index)
+        out = []
+        for key in self._by_first[1].get(readings[0], ()):
+            syls = key.split("-")
+            if len(syls) <= len(readings) or syls[:len(readings)] != list(readings):
+                continue
+            text = self.choice(key)
+            if text is not None and len(text) == len(syls) and text.startswith(chars):
+                out.append((text, syls, self.count(key, text)))
+        return out
+
+
+class ContextMemory(PunctMemory):
+    """#98 (the user 2026-11-28: 只在前後文相同時用; 2026-11-30: E3): a spelling learned across words - 測是 picked in
+    當時測｜是可以的嗎, sent: what the half learning of a word broken by a pick wrote into user.json before - kept with its
+    neighbours: keys the readings and the characters around it ("ㄘㄜˋ-ㄕˋ|時可"; ^ the start, $ the end, or English, a
+    digit or a mark beside it), a choice the spelling; one sent so CORRECTION_MIN_USES times (as half a word twice
+    before), more than every other, is shown there again (Composer._pin_contexts); picked in CONTEXT_SPREAD different
+    neighbours it is a word everywhere (user.json, Composer._learn_broken_words). Fading, the renewal of one used as
+    remembered (#78) and keeping as the other memories. context.json next to user.json, a file of its own (an older
+    version reads none), in PunctMemory's layout."""
+
+    MIN_USES = CORRECTION_MIN_USES
+
+    def places(self, readings, choice):
+        """E3 (#98, the user 2026-11-30): the neighbours this spelling of these readings was picked in and is still
+        remembered with (counting 1 at least) - CONTEXT_SPREAD of them make it a word everywhere."""
+        self._load()
+        head = readings + "|"
+        return sum(1 for k in self.picks if k.startswith(head) and self.count(k, choice) >= 1)
+
+    def has_readings(self, readings):
+        """Some spelling of these readings is remembered, with any neighbours (Composer._note_contexts asks it of every
+        stretch typed: the readings known kept while nothing changes)."""
+        self._load()
+        known = getattr(self, "_readings", None)
+        stamp = (self.version, len(self.picks))  # (as ZhFragmentMemory.starting: _prune drops keys without a new
+        if known is None or known[0] != stamp:   # version - findings #509; C++ has_prefix reads the live map)
+            known = self._readings = (stamp, {k.split("|", 1)[0] for k in self.picks})
+        return readings in known[1]
+
+
 class CustomPickMemory:
     """How often each word of 自訂詞彙 was taken with Tab (custom_picks.json next to user.json, apart so a version
     before, rewriting user.json, keeps it): words that start alike are offered most taken first (#13). Counts
@@ -887,6 +1095,7 @@ class UserModel:
         # 個人詞庫, edited in the settings window (dictionary.json next to user.json)
         self.custom = {}       # reading key -> [phrase]
         self.custom_zhuyin = set()  # 注音文 in 個人詞庫 (ㄅㄨㄚ): offered where its keys are typed
+        self.custom_zhuyin_words = {}  # (#104) 注音文 -> [(syllables, characters)] of 個人詞庫's 好ㄉ: read at once after them
         self.custom_words = []      # English words in 個人詞庫 (Kazuma), in the order given
         # its Chinese and mixed words (大谷翔平, PQC技法的ABC功能) in the order given, each with its units: ("k", key)
         # for a letter, digit, space, - or ', ("zh", reading, character) for a Chinese character (#13)
@@ -910,6 +1119,12 @@ class UserModel:
         # 日文 (#36 plan 7): 選字學習, and the 日文自訂詞彙 the settings tool writes - each a file of its own
         self.ja_picks = JaPickMemory(os.path.join(os.path.dirname(path), "ja_picks.json") if path else None,
                                      lambda: self.today())
+        # #80: the Chinese sent, 2-4 characters at a time, for Tab - in a file of its own
+        self.zh_fragments = ZhFragmentMemory(os.path.join(os.path.dirname(path), "zh_fragments.json") if path else None,
+                                             lambda: self.today())
+        # #98: a spelling learned across words with its neighbours - in a file of its own
+        self.contexts = ContextMemory(os.path.join(os.path.dirname(path), "context.json") if path else None,
+                                      lambda: self.today())
         self.ja_words_path = os.path.join(os.path.dirname(path), "ja_dictionary.json") if path else None
         self._ja_words = (None, {})
         self._custom_mtime = None
@@ -1065,6 +1280,7 @@ class UserModel:
             return False
         self._custom_mtime = mtime
         custom, shortcuts, custom_zhuyin, custom_words, custom_english = {}, {}, set(), [], set()
+        custom_zhuyin_words = {}
         entries = []
         chinese = {}
         if mtime is not None:
@@ -1080,12 +1296,19 @@ class UserModel:
                     if is_zhuyin_text(phrase):  # (its reading, if any, is the same symbols)
                         custom_zhuyin.add(phrase)
                         continue
+                    word = custom_zhuyin_word(phrase)
+                    if word or is_custom_mixed(phrase):  # (#104: 注音 written for the whole word too - AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ)
+                        reading = custom_han_reading(phrase, reading or "")
                     key = reading_key(reading)
                     if not key:
                         continue
                     syllables = key.split("-")
+                    if word:  # (#104: 好ㄉ; a version before reads a row written for the whole word with a syllable no key types)
+                        if len(word[0]) == len(syllables):
+                            custom_zhuyin_words.setdefault(word[1], []).append((tuple(syllables), word[0]))
+                        continue
                     if is_custom_mixed(phrase):
-                        # (its 注音 is of the Chinese characters alone: a version before skips the row)
+                        # (a version before reads a row written for the whole word with a syllable no key types: not typed there)
                         if sum(1 for ch in phrase if _is_han(ch)) == len(syllables):
                             it = iter(syllables)
                             entries.append((phrase, tuple(("zh", next(it), ch) if _is_han(ch) else ("k", ch)
@@ -1105,6 +1328,7 @@ class UserModel:
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         self.custom, self.shortcuts, self.custom_zhuyin = custom, shortcuts, custom_zhuyin
+        self.custom_zhuyin_words = custom_zhuyin_words
         self.chinese_shortcuts = chinese
         self.custom_words, self.custom_english = custom_words, custom_english
         self.custom_entries = entries
@@ -1283,7 +1507,9 @@ class UserModel:
         """#78: what was sent as the memory had it is used. units: [(reading, character)] of the syllables sent, None
         between runs (a mark, English, ...); each run of them whose readings and characters are a remembered phrase -
         a character inside a longer word too (字 of 補字) - gets today's day and its count as it stands (no more,
-        nothing faded given back); under 1 (it no longer counts) or already today: nothing. Returns what it changed,
+        nothing faded given back); under 1 (it no longer counts) or already today: nothing - but a half pick still
+        kept (learn_half, at a half or more today: _prune keeps it so long) is renewed too (#105: 補字 sent every day
+        went on fading, so the second pick that makes it a word came too late). Returns what it changed,
         as phrases_changed does, and whether it was the shared memory's in Simplified mode: for restore_touched."""
         if not self.phrases:
             return []
@@ -1301,7 +1527,8 @@ class UserModel:
                     continue
                 day = self.phrase_used.get(key, {}).get(phrase)
                 count = self.phrase_count(key, phrase)
-                if count < 1 or day == today:
+                half = self.phrases[key][phrase] < 1 and count >= 0.5
+                if (count < 1 and not half) or day == today:
                     continue
                 shared = self._shared_entry(key, phrase)
                 changed.append((key, phrase, (self.phrases[key][phrase], day), shared))
@@ -1378,6 +1605,8 @@ class UserModel:
             self.punct.forget()  # (標點記憶, #83)
             self.ja_phrases.forget()  # (日文's phrases, #36 plan 6)
             self.ja_picks.forget()  # (日文選字學習, #36 plan 7)
+            self.zh_fragments.forget()  # (#80: the fragments Tab suggests)
+            self.contexts.forget()  # (#98: the spellings learned with their neighbours)
 
     def forget_emails(self, counter):
         """全部清除 with 一併清除記住的 Email ticked (the settings tool bumped counter)."""
@@ -1387,7 +1616,7 @@ class UserModel:
 
     # ---- 記憶清單 (#65): the rows deleted in the settings, and what the list shows ---------------------------------
     FORGET_KINDS = ("pick", "word", "email", "correction", "english", "simp_pick", "simp_term", "punct", "ja_pick",
-                    "ja_phrase")
+                    "ja_phrase", "zh_fragment", "context")
 
     def _forgot_path(self):
         return os.path.join(os.path.dirname(self.path), FORGOT_FILE) if self.path else None
@@ -1420,6 +1649,7 @@ class UserModel:
         simplified = self.simplified
         self.set_simplified(False)  # (the shared memory itself, not the view Simplified mode lays over it)
         changed = keys_changed = simp_changed = punct_changed = ja_picks_changed = ja_phrases_changed = False
+        fragments_changed = contexts_changed = False
         for it in items:
             if not (isinstance(it, dict) and isinstance(it.get("id"), int) and not isinstance(it.get("id"), bool)
                     and it["id"] > applied and it.get("kind") in self.FORGET_KINDS
@@ -1449,6 +1679,10 @@ class UserModel:
                 ja_picks_changed |= self.ja_picks.forget_choice(key, value)
             elif kind == "ja_phrase":  # (日文's phrases, #36 plan 7: no longer predicted first)
                 ja_phrases_changed |= self.ja_phrases.forget_choice(key, value)
+            elif kind == "zh_fragment":  # (#80: no longer suggested by Tab)
+                fragments_changed |= self.zh_fragments.forget_choice(key, value)
+            elif kind == "context":  # (#98: no longer shown between its neighbours)
+                contexts_changed |= self.contexts.forget_choice(key, value)
         if changed:
             self.save()
         if simp_changed and self.simplified_path:
@@ -1461,6 +1695,10 @@ class UserModel:
             self.ja_picks.save()
         if ja_phrases_changed:
             self.ja_phrases.save()
+        if fragments_changed:
+            self.zh_fragments.save()
+        if contexts_changed:
+            self.contexts.save()
         self.set_simplified(simplified)
         self.forgot_applied = max(ids)
         try:
@@ -1468,7 +1706,8 @@ class UserModel:
                 json.dump({"format": 1, "applied": self.forgot_applied}, f)
         except OSError:
             pass
-        return changed or keys_changed or simp_changed or punct_changed
+        return (changed or keys_changed or simp_changed or punct_changed or ja_picks_changed or ja_phrases_changed
+                or fragments_changed or contexts_changed)
 
     def memory_list(self, autocorrect):
         """What the memory holds that affects typing, as the settings page lists it (#65; the settings tool lists the
@@ -1542,8 +1781,26 @@ class UserModel:
                 if choice is not None:
                     ja.append(row(kind, k, choice, choice, k, memory.count(k, choice),
                                   memory.used.get(k, {}).get(choice), note))
+        tab = []  # (#80: the fragments Tab suggests - sent MIN_USES times; the words picked are picks' rows)
+        self.zh_fragments.enable(True)
+        for k in self.zh_fragments.picks:
+            choice = self.zh_fragments.choice(k)
+            if choice is not None:
+                tab.append(row("zh_fragment", k, choice, choice, k.replace("-", " "), self.zh_fragments.count(k, choice),
+                               self.zh_fragments.used.get(k, {}).get(choice), ""))
+        context = []  # (#98: the spellings learned across words in effect, 前後文 - the neighbours with one ＿ a character)
+        self.contexts.enable(True)
+        for k in self.contexts.picks:
+            choice = self.contexts.choice(k)
+            readings, _, around = k.rpartition("|")
+            if choice is None or not readings or len(around) != 2:
+                continue
+            note = ("開頭" if around[0] == "^" else around[0]) + "＿" * len(choice) + ("結尾" if around[1] == "$" else around[1])
+            context.append(row("context", k, choice, choice, readings.replace("-", " "), self.contexts.count(k, choice),
+                               self.contexts.used.get(k, {}).get(choice), note))
         return {"picks": ordered(picks), "words": ordered(words), "emails": ordered(emails), "keys": ordered(keys),
-                "punct": ordered(punct), "ja": ordered(ja), "simplified": simp}
+                "punct": ordered(punct), "ja": ordered(ja), "tab": ordered(tab), "context": ordered(context),
+                "simplified": simp}
 
     def import_memory(self, counter):
         """The settings tool restored a backup (counter bumped): merge import-memory.json, put next
@@ -1608,6 +1865,10 @@ class UserModel:
             self.ja_phrases.merge(data["ja_phrases"])
         if "ja_picks" in data:  # 日文選字學習 (#36 plan 7): its own file
             self.ja_picks.merge(data["ja_picks"])
+        if "zh_fragments" in data:  # #80: the fragments Tab suggests, its own file
+            self.zh_fragments.merge(data["zh_fragments"])
+        if "context" in data:  # #98: the spellings learned with their neighbours, its own file
+            self.contexts.merge(data["context"])
         simp = data.get("simplified")
         if isinstance(simp, dict):  # 簡體輸出's own memory (#32): the higher count and the later day, as above
             simp_used = simp.get("used") if isinstance(simp.get("used"), dict) else {}

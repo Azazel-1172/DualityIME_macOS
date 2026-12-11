@@ -1,0 +1,20 @@
+# End-to-end checks of #79 (the user 2026-11-25: 補字 typed 補自; 2026-12-01 the other words): the words of
+# tools/build_lexicon.py SUPPLEMENT_WORDS, added to data/lexicon.txt and to data/bigram.bin's statistics, type as words -
+# alone where the corpus has them more often than their homophones, in a sentence the others (很常, 一鍵, 測試集, 訓練集 alone
+# are still 很長, 一件, 測試及, 訓練及: their homophones are more common).
+#   make e2e E2E=cpp/tools/supplement_words_cases.txt
+1j3y4{ENTER} => 補字
+5j/ jp6t;6m/4y41j3y4{ENTER} => 中文常用字補字
+cp3t;6ru;3x/3vul4cj84{ENTER} => 很常講冷笑話
+w8 cp3t;6fm4{ENTER} => 他很常去
+ru; nji3u.3wj6qu04u ru04g;4tj06{ENTER} => 將所有圖片一鍵上傳
+ej; fm {ENTER} => 光驅
+n9 rup42u04sl3ej; fm 2k7g6c.4{ENTER} => 塞進電腦光驅的時候
+dk3y94hk4g4ru6g;42jo4ai6vu/6vul4s/6yji4yjo4c.4hk4g4{ENTER} => 可在測試集上對模型效能做最後測試
+y945j/ vul3vu/6vmp4xu04ru6g;4dk3cji42k6xu;6cl32k7ru,6eji3{ENTER} => 在中小型訓練集上可獲得良好的結果
+u,3s/6e.4gk42u/4zj4y862k7u/ gj4au4a83{ENTER} => 也能夠設定複雜的英數密碼
+5. ru3{ENTER} => 週幾
+vu6ej045. ru3yji4z04{ENTER} => 習慣週幾做飯
+tj/6g4{ENTER} => 重試
+y/ g; {ENTER} => 增傷
+e;4ru/ {ENTER} => 槓精

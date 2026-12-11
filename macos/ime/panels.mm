@@ -1101,6 +1101,8 @@ struct Panels::Impl {
     bool last_end_ok = false, last_tip_ok = false;
     Box last_guess;  // the hint's last guessed place (an app that never tells the place after the last character)
     bool last_guess_ok = false;
+    Box last_comp;  // ...the text's own, for the candidate box (#102)
+    bool last_comp_ok = false;
     ImeState state;
     // (text_service.cpp OnLayoutChange: an app that does not know yet where the text just typed is - browsers, their
     // page drawn in another process - is asked again a moment later, and the boxes put right then)
@@ -1150,6 +1152,17 @@ void Panels::update(const ImeState& s, const ImeSettings& cfg) {
     int len = static_cast<int>(s.composition.size());
     Box comp{}, end{};
     bool have_comp = len && m.places.char_box && m.places.char_box(0, comp);
+    // (#102, GitHub Issue #13: an app that told where the text is and just cannot now - still laying it out - the
+    // candidate box stays where it was last put right in this text, as the hint does (last_end), not at the caret or
+    // the screen's bottom below; one that never told: as before. Windows asks the system caret first: none here)
+    if (!len) m.last_comp_ok = false;
+    if (have_comp) {
+        m.last_comp = comp;
+        m.last_comp_ok = true;
+    } else if (len && m.last_comp_ok) {
+        comp = m.last_comp;
+        have_comp = true;
+    }
     // nothing being typed (快速填入 opened, the symbol keyboard): where the caret is; nothing known: the bottom of
     // the screen, as upstream's last resort is the window's
     if (!have_comp && !(m.places.caret_box && m.places.caret_box(comp))) {
@@ -1275,7 +1288,15 @@ void Panels::update(const ImeState& s, const ImeSettings& cfg) {
         m.bar.hide();
     }
     if (!s.hint.empty() && s.candidates.empty() && s.symbol_page < 0) {
-        m.hint.show(s.hint, end, 0, line_rect || !exact_end);
+        // (after the last character; with the caret inside - a bracket Tab closes there, #97 - after the character
+        // before the caret, where Tab puts it)
+        Box hint_at = end;
+        bool rough = line_rect || !exact_end;
+        if (s.cursor > 0 && s.cursor < len && rect_at(s.cursor - 1, rc)) {
+            hint_at = rc;
+            rough = false;
+        }
+        m.hint.show(s.hint, hint_at, 0, rough);
         if (m.places.log) {
             char line[200];
             std::snprintf(line, sizeof line, "  hint %s: len %d, text from %.0f,%.0f, end %.0f-%.0f (%s)%s",
@@ -1312,7 +1333,7 @@ void Panels::hide() {
     // what was typed is gone (sent as shown, the focus elsewhere): the asks again still to come are for it - not made,
     // or they would ask the app where text no longer there is
     ++m.generation;
-    m.last_end_ok = m.last_tip_ok = m.last_guess_ok = false;
+    m.last_end_ok = m.last_tip_ok = m.last_guess_ok = m.last_comp_ok = false;
     m.cand.hide();
     m.bar.hide();
     m.hint.hide();

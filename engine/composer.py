@@ -13,7 +13,8 @@ from . import candlayout
 from .lexicon import (AS_ENGLISH, MAX_PHRASE_LEN, SPLIT_MARK, ZHUYIN_TEXT, completion_index, is_code, is_email, is_han,
                       load_completion,
                       is_zhuyin_text, split_keys)
-from .zhuyin import FINALS
+from .zhuyin import ADJACENT, FINALS
+from .lm_units import END_MARK, PAUSE_MARK, boundary_units
 
 # keys that become full-width punctuation outside English words
 PUNCT = {
@@ -48,6 +49,11 @@ PUNCT_SWAPS = {
 }
 BRACKETS = {"\u300c": "\u300d", "\u300e": "\u300f", "\uff08": "\uff09", "\u3010": "\u3011", "\u300a": "\u300b", "\u3008": "\u3009", "\u201c": "\u201d", "\u3014": "\u3015", "(": ")"}
 CLOSERS = {c: o for o, c in BRACKETS.items()}  # (標點記憶, #83: a pair is remembered by its opening bracket)
+# #97 findings #255: the closing keys - typed right before the very closing bracket the key would type, the caret moves
+# past it instead of a second one going in (findings #258: only that one)
+CLOSE_KEYS = ("]", "}", ")", '"')  # (" - the same mark both ways: the user 2026-11-29)
+HALF_PAIRS = {"[": "]", "{": "}", '"': '"'}  # (#97: half-width opening marks BRACKETS leaves out, and the quote)
+OPEN_PAIR_KEYS = '[{("'  # (#97 findings #346: the keys an opening bracket is typed with - in 中日混打 one of a romaji's)
 
 
 def opener(mark):
@@ -140,12 +146,14 @@ COST_FORCED_TOKEN = -100.0  # the user picked "English/number" for these keys
 COST_DOUBLE_KEY = 1.0   # syllable read with one doubled key left out (ssu3)
 COST_REORDERED = 0.4    # zhuyin parts typed out of order ("us3" for ㄋㄧˇ)
 # 注音自動校正 (tuned with tools/autocorrect_eval.py)
-GUESSES = frozenset(("adjacent", "punct"))  # #61: corrections guessing what keys that spell nothing meant (a key next
+GUESSES = frozenset(("adjacent", "punct", "stray"))  # #61: corrections guessing what keys that spell nothing meant (a key next
 # to the right one, a punctuation key out of order): one never holds another up (v3.2 is no 史都); 校正記憶, a key
 # typed twice, a tone left out or digits out of order do, as before
 COST_ADJACENT = 1.5     # syllable read with one key swapped for the one next to it (si3 = 你), only
                         # with Chinese right before or after it (not gpt4 = 神4, pythong = 嗯thong)
 COST_NO_TONE = 1.0      # syllable typed without its tone key, another one right after it (5k1u0 = 這邊)
+COST_STRAY_KEY = 1.5    # #115: syllable read with a key next to one of its own left out (su3xcl3 = 你好), as a key next to
+                        # the right one: only next to a syllable
 SWAP_GAIN_NO_WORD = 3.5   # log10: how much better the sentence must read to swap a syllable that spells
                           # something, but makes no word, for its neighbour's (老嗎 -> 好嗎)
 SWAP_GAIN_WORD = 3.0      # ...and one that makes a word of the dictionary (你老嗎 -> 你好嗎)
@@ -213,8 +221,11 @@ ORDER_LM_THRESHOLDS_Q16 = {
 }
 COST_RARE = 3.0         # syllable whose most common character is obscure (ㄙㄟ 㩙)
 RARE_SCORE = -6.0       # log10 frequency below which a syllable counts as obscure
+UNCOMMON_AFTER_ENGLISH = -5.0  # ...and right after English, a first-tone one typed with a punctuation key (findings #282 #286)
 MAX_SYL_KEYS = 5        # initial + medial + final + tone, plus slack
 MAX_RAW = 100           # keys in the buffer before the oldest phrase is sent (the ASUS IME: about 100)
+CONTEXT_SPREAD = 3  # #98 (E3, the user 2026-11-30): a spelling picked in so many different neighbours is a word everywhere
+PASTE_MAX = 500         # characters Ctrl+V puts into the text being typed (#107, the user 2026-11-29); more, or lines: sent
 
 
 class Token:
@@ -256,6 +267,36 @@ def _word_starts_after(tok):
                                   not tok.value.isascii())
 
 
+def _set_apart(tokens, k):
+    """The run of one syllable at tokens[k] is set apart, so it is typed as alone - a pick counting in full (#108, the
+    user 2026-11-29: 唉 picked 8 times, 唉 恨拳頭 came out 埃 恨拳頭). On each side, past spaces: the buffer's edge or a
+    mark (not a name's ·) sets it apart, and so does Chinese with only spaces between (唉 恨拳頭); English or digits with
+    a space between are passed over (OK 好, 12 好) - Chinese beyond them makes it a sentence (讀 python 書, 這樣OK 吧:
+    the user's choice); English with no space between keeps it in a sentence (CP值: LEAD_BONUS). A syllable being typed
+    counts as Chinese."""
+    for step in (-1, 1):
+        j, english = k + step, False
+        if 0 <= j < len(tokens) and tokens[j].kind == "en" and (step > 0 or not tokens[j].raw.endswith(" ")):
+            return False  # (English right beside it, no space between)
+        while 0 <= j < len(tokens):
+            t = tokens[j]
+            mark = t.kind in ("lit", "fix")
+            if mark and t.value in (" ", FULL_SPACE):
+                pass
+            elif t.kind == "en" or (mark and t.value.isascii() and t.value.isalnum()):
+                english = True
+            elif mark and t.value != "·":
+                break  # (a mark)
+            elif t.kind in ("zh", "partial"):
+                if english:
+                    return False
+                break
+            else:
+                return False  # (a name's ·)
+            j += step
+    return True
+
+
 def _after_chinese_mark(toks, end=None):
     """toks[:end] (all of them by default) end in punctuation keys read as marks right after Chinese (我， + a063): a
     word starts after them (#52, the user 2026-11-18); not after ones inside English (abc.def, 10:30)."""
@@ -269,7 +310,7 @@ def _after_chinese_mark(toks, end=None):
 def tokenize(raw, table, user=None, english=(), forced=(), after_english=False,
              digits_as_zhuyin=False, literal=(), chinese=(), fixed=None, lexicon=None, breaks=(), exact=(),
              taken=None, bigram=None, lm=None, sent="", context_len=None, marks=False, lit_keys=False, starts=False,
-             picks=None, ja=None):
+             picks=None, ja=None, bound=None):
     """Split raw keys into the cheapest sequence of tokens.
 
     literal: raw offsets of keys that are always themselves (numpad digits and
@@ -298,7 +339,7 @@ def tokenize(raw, table, user=None, english=(), forced=(), after_english=False,
         tokens = _tokenize_run(raw, table, user, english, forced, after_english, digits_as_zhuyin, chinese, lexicon,
                                breaks, exact, True, starts, ja)
         return _check_corrections(tokens, table, lexicon, user, exact, bigram, lm, sent, context_len, marks,
-                                  lit_keys, picks) if table.autocorrect else tokens
+                                  lit_keys, picks, bound) if table.autocorrect else tokens
     tokens, start, spaced = [], 0, False
     for a, b, text in cuts + [(len(raw), len(raw), None)]:
         if a < start:
@@ -324,7 +365,7 @@ def tokenize(raw, table, user=None, english=(), forced=(), after_english=False,
                 spaced = _word_starts_after(tokens[-1])
         start = b
     return _check_corrections(tokens, table, lexicon, user, exact, bigram, lm, sent, context_len, marks,
-                              lit_keys, picks) if table.autocorrect else tokens
+                              lit_keys, picks, bound) if table.autocorrect else tokens
 
 
 def _tokenize_run(raw, table, user=None, english=(), forced=(), after_english=False,
@@ -567,6 +608,20 @@ def _tokenize_run(raw, table, user=None, english=(), forced=(), after_english=Fa
         if old is None or c < old[0]:
             best[j][state] = (c, prev[1] + [tok])
 
+    def punct_after_english(i, j, reading, tokens):
+        """findings #282 #286 (the user 2026-11-29 「這類都修」): an uncommon first-tone syllable (below
+        UNCOMMON_AFTER_ENGLISH) typed with a punctuation key and set apart - a space or a mark before it - right after
+        English costs as an obscure one: born c. 1900, see d., Mr y. Smith, run ; stay English. Common ones or other
+        tones (app 有問題 u.3, Mac 也可以 u,3, iOS 上沒有 g;4, nice 耶 u,7 - findings #356), glued to the English (emailg.),
+        alone, after Chinese, or starting a word with the next syllable: as before."""
+        if i == 0 or raw[j - 1] != " " or raw[i - 1].isalnum() or not any(k in zh_punct for k in raw[i:j]) or \
+                table.score(reading) >= UNCOMMON_AFTER_ENGLISH:
+            return 0.0
+        last = next((t for t in reversed(tokens) if t.kind != "lit"), None)
+        if not (last.kind == "en" if last is not None else after_english):
+            return 0.0
+        return 0.0 if starts_phrase(j, reading) else COST_RARE
+
     def going_on(i):
         """The splits up to i to go on from (by then every token ending at i has been offered): both kinds only while
         the other one ends in English with no space, its switch still to come; else the cheaper alone (a tie: the
@@ -611,7 +666,8 @@ def _tokenize_run(raw, table, user=None, english=(), forced=(), after_english=Fa
                     not table.parse_syllable(raw[i + 1:j]) and \
                     (not any(k.isdigit() for k in raw[i + 1:j - 1]) or holds(prev[1], i))
                 if as_typed:
-                    offer(j, syllable_cost(table, *parsed) + crosses(i, j), prev, Token("zh", raw[i:j], parsed[0], i))
+                    offer(j, syllable_cost(table, *parsed) + crosses(i, j) + punct_after_english(i, j, parsed[0], prev[1]),
+                          prev, Token("zh", raw[i:j], parsed[0], i))
                 picked = memory.choice(raw[i:j]) if memory is not None and i not in exact else None
                 if not table.autocorrect and picked != AS_ENGLISH:
                     picked = None  # (off: no correction from what was picked)
@@ -658,6 +714,17 @@ def _tokenize_run(raw, table, user=None, english=(), forced=(), after_english=Fa
                         reading = max(near, key=table.score)
                         offer(j, syllable_cost(table, reading, True) + cost, prev,
                               Token("zh", raw[i:j], reading, i, "adjacent"))
+                    # #115: a key next to one of its own pressed with it (su3xcl3 is 你好, the x by c of ㄏ; not before a
+                    # digit, as a key typed twice): a guess like a key next to the right one - only next to a syllable
+                    # that holds it up or stands on its own; the most common of what it may be, the words around it
+                    # choose (_check_corrections)
+                    strays = [] if j < n and raw[j].isdigit() and raw[j - 1].isdigit() else \
+                        _gated_strays(table, raw, i, j, english, prev[1], lexicon)
+                    if strays and (holds(prev[1], i) or any(
+                            stands(j, k) for k in range(j + 2, min(j + MAX_SYL_KEYS, n) + 1))):
+                        reading, in_order = max(strays, key=lambda p: table.score(p[0]))
+                        offer(j, syllable_cost(table, reading, in_order) + COST_STRAY_KEY + crosses(i, j), prev,
+                              Token("zh", raw[i:j], reading, i, "stray"))
                     # the tone key (or the space of a first tone) left out, a syllable right after
                     # it (5k1u0 = 這邊): the most common tone for now; the words around it choose
                     # (_check_corrections). Not before a final on its own (2u + .4 ㄡˋ is the
@@ -841,7 +908,76 @@ def _without_double(table, keys, english):
     return None
 
 
+def _without_stray(table, keys, english, front=True):
+    """#115 (the user 2026-12-02): a syllable typed with a key next to one of its own pressed with it (x by c of ㄏ:
+    xcl3 or cxl3 for cl3 好, k by l in ckl3): the parses (reading, in order) with either of two neighbouring keys left
+    out, in key order, none twice - [] for none. Not the space bar (a first tone and what sets words apart), nor a digit
+    key (a tone key is one: 有4個 typed u.34ek7 would lose its 4), nor an English word (excel). Only what is left in
+    zhuyin order (2026-12-03, consult #115, findings #443: 我lp你 read l + su3 reordered as 鳥); front: the first key
+    may be the one left out."""
+    if keys.rstrip(" ").lower() in english:
+        return []
+    out = []
+    for k in range(1, len(keys)):
+        a, b = keys[k - 1], keys[k]
+        if a == b or a in " 0123456789" or b in " 0123456789" or b not in ADJACENT.get(a, ""):
+            continue
+        for drop in (k - 1, k):
+            if drop == 0 and not front:
+                continue
+            parsed = table.parse_syllable(keys[:drop] + keys[drop + 1:])
+            if parsed and parsed[1] and parsed not in out:
+                out.append(parsed)
+    return out
+
+
+STRAY_WORD_MIN = -5.5  # (#115 Type II: the word across the left-out key this common at least - 你好 -5.27, 大海 -5.12; not
+#                        the homophones a reading alone finds, 試行 -5.89 for 是行 of 我是b型, 試開 -6.58 of 就是s開頭)
+
+
+def _gated_strays(table, raw, i, j, english, before, lexicon):
+    """#115 as the user chose 2026-12-03 (consult #115, Neon v4 1.2; items/115-stray-neighbour-key.md): the parses
+    _without_stray offers for raw[i:j] at the split, gated -
+      - none right after English typed on (as the tone guess: alexa排名, 搞etf - keys of a word, more likely)
+      - none where the guess before is a key next to the right one and its keys from any but the first on to j spell a
+        syllable (我g學: a letter and a syllable, two guesses holding each other up; 我ai學: aiv read ㄇㄛ, then vm,6 -
+        consult #115 round five, 2026-12-03: checking from its second key alone let two letters before a syllable of
+        four keys through, 164 of them, 我ai學 typed 我摸魚)
+      - Type I (the keys less the first one spell no syllable: ckl3): never the first key left out; two letters then a
+        syllable (aiu3) never where the letters are an English word (ui, ap), else only with the word below
+      - Type II (they do: xcl3, cxl3 - a letter glued to a whole syllable as much as a key pressed with one): only
+        where what is left makes a word of STRAY_WORD_MIN or more with the syllable before it (你 + 好; not 看 + 面 of
+        看a片)."""
+    last = before[-1] if before else None
+    if last is not None and last.kind == "en" and not last.raw.endswith(" "):
+        return []
+    if last is not None and last.kind == "zh" and last.corrected == "adjacent" and \
+            any(table.parse_syllable(raw[k:j]) for k in range(last.start + 1, i)):
+        return []
+    keys = raw[i:j]
+    type1 = not table.parse_syllable(keys[1:])
+    if type1 and not _letters_then_syllable(table, keys):
+        return _without_stray(table, keys, english, front=False)
+    # (two letters then a syllable - aiu3, uil4: consult #115 rounds seven and eight, the user's choice 2026-12-03, Codex's
+    # c_en: letters in the English list (ui, ap, ok...) are an abbreviation typed on purpose, never guessed - 我uil4, not
+    # 我要; other letters as Type II, only where what is left makes a word with the syllable before: 我ai以 stays, as
+    # aiu3 read ㄇㄧˇ makes no word)
+    if type1 and english and keys[:2].lower() in english:
+        return []
+    if last is None or last.kind != "zh" or lexicon is None:
+        return []
+    return [p for p in _without_stray(table, keys, english, front=not type1)
+            if max((s for _, s in lexicon.entries.get(f"{last.value}-{p[0]}", ())), default=-99.0) >= STRAY_WORD_MIN]
+
+
+def _letters_then_syllable(table, keys):
+    """keys are two letters and then a syllable (aiu3: ai + u3) - #115's two-letter case."""
+    return len(keys) >= 4 and keys[:2].isascii() and keys[:2].isalpha() and bool(table.parse_syllable(keys[2:]))
+
+
 _PROTECT_SYMBOLS = re.compile(r"[@:\\]")
+_INITIALS = re.compile(r"(?:[A-Za-z]\.){2,}")  # (a.b.c., e.g.: English for sure - findings #361)
+_INITIALS_AFTER_TONE = re.compile(r"(?<=[3467])(?:[A-Za-z]\.){2,}$")  # (我a.b.c.: those keys alone - findings #363)
 _NAME_PARTS = re.compile(r"[./_-]")
 
 
@@ -849,16 +985,21 @@ def _protected_offsets(raw, english, learned, mine=(), codes=()):
     """Offsets of the keys 注音自動校正 must leave alone: each run up to a space that is English
     for sure. A known word (look, google, learned or in 個人詞庫), a capital in it (Python), an
     address or path (abc@example.com, d:) or a name with a word in it (setup.exe). (. , / ; - are zhuyin
-    keys, so a dot alone says nothing: x.3 is 漏.)"""
+    keys, so a dot alone says nothing: x.3 is 漏.) Initials with dots, two pairs or more (a.b.c., e.g.), too:
+    with 注音自動校正 on, a.b.c. d came out a.肉齁d once ㄏㄡ was no longer obscure (findings #361, #103)."""
     out = set()
     for m in re.finditer(r"[^ ]+", raw):
         run = m.group()
         low = run.lower()
         parts = [q for q in _NAME_PARTS.split(run) if len(q) >= 3 and q.isalpha()]
         if run in learned or run in codes or low in mine or known_word(run, english) or run != low or \
-                _PROTECT_SYMBOLS.search(run) or \
+                _PROTECT_SYMBOLS.search(run) or _INITIALS.fullmatch(run) or \
                 any(known_word(q, english) or q in learned or q in codes or q.lower() in mine for q in parts):
             out.update(range(m.start(), m.end()))
+            continue
+        tail = _INITIALS_AFTER_TONE.search(run)  # (initials typed right after a syllable's tone key, no space: 我a.b.c.)
+        if tail:
+            out.update(range(m.start() + tail.start(), m.end()))
     return out
 
 
@@ -906,12 +1047,21 @@ def _better_word(readings, k, lexicon, user):
     return word - _apart_score(readings, k, lexicon)
 
 
+def _guess_readings(table, tok):
+    """The syllables a guess's keys may be (GUESSES but punct): with a key next to one of them (adjacent), or with a
+    key pressed with one of them left out (stray, #115: xcl3 is 好 or 老)."""
+    if tok.corrected == "stray":
+        return [r for r, _ in _without_stray(table, tok.raw, ())]
+    return table.adjacent_parses(tok.raw)
+
+
 def _best_neighbour(table, tok, readings, k, lexicon, user):
     """(reading, score, scored) of the syllable a key next to one of tok's makes the best word with (see
     _word_score), syllable k of readings - (None, None, []) if none makes a word - and every neighbour that makes one,
-    with its score, in order (the model's turn reads them again: scored once, /code-review high 2026-11-21)."""
+    with its score, in order (the model's turn reads them again: scored once, /code-review high 2026-11-21). A key
+    pressed with one of tok's (#115) the same: what tok's keys may be without it."""
     best_alt, best, scored = None, None, []
-    for alt in table.adjacent_parses(tok.raw):
+    for alt in _guess_readings(table, tok):
         score = _word_score(readings[:k] + [alt] + readings[k + 1:], k, lexicon, user)
         if score is None:
             continue
@@ -995,7 +1145,7 @@ def _model_reads_it(tokens, run, k, readings, lexicon, user, bigram, lm, numbers
 
 
 def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None, lm=None, sent="", context_len=None,
-                       marks=False, lit_keys=False, picks=None):
+                       marks=False, lit_keys=False, picks=None, bound=None):
     """The 注音自動校正 that needs the words around a syllable, once the keys are split:
     digits read out of order (817) stay zhuyin on their own (吧) or in a word (好吧), or at the end
     of a run when 長句選字加強's model expects the syllable there (lm, _model_reads_it: 我們走吧), else they
@@ -1024,7 +1174,27 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
     # (the readings of the runs before: _model_reads_it's context is what was sent, then the engine's own choice for
     # them, as its text before - worked out only when asked for)
     earlier = []  # (each the EN_MARKs before it - marks only, #41 - and its readings)
-    gap_texts = _gap_texts(tokens, lit_keys) if marks else {}
+    # (#48, findings #454: a model reading the marks - bound: (the text sent, Composer._shown_in) - gets what convert
+    # gives it: the text before the run as shown, encoded whole; each part before keeps its text then, not its marks;
+    # shown at the run it comes before, the numbers decided by then applied - the . after 817 a number is half width,
+    # as convert shows it: findings #463)
+    if bound is not None:
+        gaps, enc = _gap_tokens(tokens), (lambda text: text)
+
+        def gap_text(run):
+            shown = bound[1](_numbers_applied(tokens, numbers) if numbers else tokens)
+            return "".join(shown(t) for t in gaps.get(id(run[0]), ()))
+    else:
+        gap_texts, enc = (_gap_texts(tokens, lit_keys) if marks else {}), (context_units if marks else (lambda text: ""))
+
+        def gap_text(run):
+            return gap_texts.get(id(run[0]), "")
+    n_ctx = context_len or LM_CONTEXT
+
+    def ctx_of(text):
+        if bound is not None:
+            return "".join(boundary_units(bound[0] + text, right_han=True))[-n_ctx:]
+        return (sent + text)[-n_ctx:]
     current = [""]  # (the marks before the run being checked: read last, as convert reads them before the run)
     # (the text sent since the last syllable that stays Chinese: digits that became a number at the end of a run, then
     # what lies before the next run; its marks are worked out together, as convert sees the number next to it - 824ok
@@ -1035,12 +1205,13 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
     def context():
         text = "".join(m + "".join(ch for _, _, p in convert(e, lexicon, user, {}, bigram) for ch in p if is_han(ch))
                        for m, e in earlier)
-        return (sent + text + current[0])[-(context_len or LM_CONTEXT):]
+        return ctx_of(text + current[0])
 
     for run in _zh_runs(tokens):
         readings = [t.value for t in run]
-        pending += gap_texts.get(id(run[0]), "")
-        current[0] = context_units(pending) if marks else ""
+        before_gap = pending
+        pending += gap_text(run)
+        current[0] = enc(pending)
         for k, t in enumerate(run):
             if t.corrected == "order" and picked(t) in ("", AS_ENGLISH):
                 numbers.add(id(t))  # (picked as a number twice)
@@ -1049,11 +1220,15 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
                 if (gain is None or gain <= ORDER_DIGITS_GAIN) and \
                         not _model_reads_it(tokens, run, k, readings, lexicon, user, bigram, lm, numbers, context):
                     numbers.add(id(t))
+        if bound is not None and id(run[0]) in numbers:
+            # (#48, findings #464: its first syllable a number now - the mark before it is shown by that number, as
+            # convert shows it: abc.817ok's . joined to English on both sides; this run's own checks never read it then)
+            pending = before_gap + gap_text(run)
         part = []  # (the run as convert will see it: cut where its digits became a number, which reads no Chinese)
         for t in run:
             if id(t) in numbers:
                 if part:
-                    earlier.append((context_units(pending) if marks else "", part))
+                    earlier.append((enc(pending), part))
                     part, pending = [], ""
                 pending += t.raw  # (the number: digits before what follows it)
             else:
@@ -1061,19 +1236,10 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
                     starts[t.start] = len(earlier)
                 part.append(t.value)
         if part:
-            earlier.append((context_units(pending) if marks else "", part))
+            earlier.append((enc(pending), part))
             pending = ""
     if numbers:
-        out = []
-        for t in tokens:
-            if id(t) not in numbers:
-                out.append(t)
-            elif out and out[-1].kind == "en" and out[-1].raw.isdigit() and \
-                    out[-1].start + len(out[-1].raw) == t.start:
-                out[-1] = Token("en", out[-1].raw + t.raw, out[-1].raw + t.raw, out[-1].start)
-            else:
-                out.append(Token("en", t.raw, t.raw, t.start))
-        tokens = out
+        tokens = _numbers_applied(tokens, numbers)
     if lexicon is None:
         return tokens
     def in_sentence(readings, k, reading, fx=None):
@@ -1118,7 +1284,7 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
                 n = starts.get(run[0].start, len(earlier))
                 text = "".join(m + "".join(ch for _, _, p in convert(e, lexicon, user, {}, bigram) for ch in p
                                            if is_han(ch)) for m, e in earlier[:n])
-                ctx = (sent + text + (earlier[n][0] if n < len(earlier) else ""))[-(context_len or LM_CONTEXT):]
+                ctx = ctx_of(text + (earlier[n][0] if n < len(earlier) else ""))
                 view.append(lm.view(ctx) if ctx else lm)
             return _swap_lm_gain(readings if rds is None else rds, k, alt, base, lexicon, bigram, view[0],
                                  chars(fx, k, rds))
@@ -1154,7 +1320,7 @@ def _check_corrections(tokens, table, lexicon, user=None, exact=(), bigram=None,
             return False
 
         for k, t in enumerate(run):
-            if t.corrected == "adjacent":
+            if t.corrected in ("adjacent", "stray"):  # (#115: what the keys may be without a key pressed with them too)
                 best_alt, best, scored = _best_neighbour(table, t, readings, k, lexicon, user)
                 if best_alt is not None and strong:
                     # (the best word score with the model's gain over the best word's, when that beats it clearly)
@@ -1437,8 +1603,6 @@ PER_SPAN = 8            # phrases tried per reading span
 
 
 DICT_FLOOR = 0.4  # how far below the dictionary score the corpus may pull a phrase
-
-
 def corpus_unigram(bigram, lexicon, phrase, score):
     """Use the corpus frequency the bigram was trained with, so both speak
     the same language.
@@ -1456,17 +1620,18 @@ def corpus_unigram(bigram, lexicon, phrase, score):
     return max(u + share, score - DICT_FLOOR)
 
 
-def transition(bigram, prev, phrase, unigram):
-    """Score of `phrase` after `prev`: bigram interpolated with unigram."""
+def transition(bigram, prev, phrase, unigram, reading_share=0.0):
+    """Score of `phrase` after `prev`: bigram interpolated with unigram. reading_share (log10, <= 0): what the pair
+    counts of the phrase is only the reading typed (#106, _edge)."""
     if bigram is None or not prev:
         return unigram  # nothing to compare against, so no penalty either
     b = bigram.logp(prev, phrase)
     if b is None:
         return UNSEEN_PAIR + unigram
-    return log10_add(LOG_BIGRAM_WEIGHT + b, UNSEEN_PAIR + unigram)
+    return log10_add(LOG_BIGRAM_WEIGHT + (b + reading_share), UNSEEN_PAIR + unigram)
 
 
-def context_transition(bigram, prev, phrase, unigram):
+def context_transition(bigram, prev, phrase, unigram, reading_share=0.0):
     """transition() from the phrase sent last (prev_word) to the first phrase of the run. The corpus
     was cut into the dictionary's words, so a pair that makes one of them was never counted as a
     pair: 怎麼 sent, then 辦 alone lost to 半 (怎麼半天 was counted, 怎麼辦 only as one word). Such
@@ -1480,8 +1645,10 @@ def context_transition(bigram, prev, phrase, unigram):
     if bigram is None or not prev:
         return unigram
     if len(prev) < 2:
-        return transition(bigram, prev, phrase, unigram)
+        return transition(bigram, prev, phrase, unigram, reading_share)
     b = bigram.logp(prev, phrase)
+    if b is not None:
+        b += reading_share  # (#106: the pair's own count only, not the word's share below)
     if len(prev) + len(phrase) <= MAX_PHRASE_LEN:
         whole, part = bigram.unigram(prev + phrase), bigram.unigram(prev)
         if whole is not None and part is not None:
@@ -1529,7 +1696,11 @@ BAR = (-1, 0)      # ...kept by a pick from the bar above the text, which leaves
                    # in place of the span of the pick, and kept until the text is sent or edited there
 SOFT = (-2, 0)     # ...the syllable picked from the bar itself (#57): as BAR, but it gives way to a word the syllables
                    # after it make with it (_overrides_shown)
-BY_BAR = (BAR, SOFT)
+CUSTOM = (-3, 0)   # ...a character of 個人詞庫's Chinese + 注音文 word read at once (#104, findings #332): as BAR, and
+                   # gone as soon as the word is no longer read there (findings #336)
+CONTEXT = (-4, 0)  # ...a spelling learned with its neighbours shown between them (#98, _pin_contexts): made again every
+                   # time the text is read
+BY_BAR = (BAR, SOFT, CUSTOM, CONTEXT)
 
 
 def place_weight(reading, ch, user):
@@ -1572,6 +1743,8 @@ def single_scores(reading, scored, lexicon, user, bigram):
 
 LM_CONTEXT = 32    # 接續前文選字 (#37): the Chinese characters just sent that the model reads first, at most
 LM_CONTEXT_MAX = 64  # ...kept for plus and max, which may read 64 (選字模型, #41: lm_context_len_plus / _max)
+SENT_TEXT_KEEP = 2048  # #48: characters of sent text kept for a model that reads the marks (trimmed past it, _sent_add)
+ENTER_MARK = "；"      # #48: what an Enter that sends is to such a model (a pause, also between digits: 2026；3月)
 LM_TIERS = ("light", "plus", "max")
 
 
@@ -1592,6 +1765,42 @@ def context_units(text):
     return "".join(m if len(m) == 1 and is_han(m) else language_model.EN_MARK for m in _UNIT.findall(text))
 
 
+def _char_side(ch):
+    """#112 標點跟著前面的字: "zh" (a Chinese character, 注音), "en" (a letter or digit, full-width ones too), "ja" (kana)
+    or None (a space, a mark, anything else) for a character typed or sent."""
+    o = ord(ch)
+    if ch.isascii():
+        return "en" if ch.isalnum() else None
+    if 0xFF10 <= o <= 0xFF19 or 0xFF21 <= o <= 0xFF3A or 0xFF41 <= o <= 0xFF5A:
+        return "en"
+    if 0x3041 <= o <= 0x30FA or 0x30FC <= o <= 0x30FF or 0xFF66 <= o <= 0xFF9F:
+        return "ja"
+    if is_han(ch) or 0x3105 <= o <= 0x312F or 0x31A0 <= o <= 0x31BF or ch in "ˊˇˋ˙":
+        return "zh"
+    return None
+
+
+def _text_side(text, japanese=False):
+    """#112: the side of text's last character that is no space or mark (_char_side); japanese: the text ends in
+    Japanese, its kanji too. None when it has none."""
+    for ch in reversed(text):
+        side = _char_side(ch)
+        if side is not None:
+            return "ja" if japanese and side != "en" else side
+    return None
+
+
+def _still_open(open_, text):
+    """#112 (findings #394): the opening brackets not closed yet (a string, the last last) after text is sent - each
+    opening one kept, each closing one closing the last (any kind); the last 20 kept."""
+    for ch in text:
+        if ch in BRACKETS or ch in ("[", "{"):
+            open_ += ch
+        elif (ch in CLOSERS or ch in ("]", "}")) and open_:
+            open_ = open_[:-1]
+    return open_[-20:]
+
+
 def _gap_text(t, lit_keys=False):
     """A token that is no syllable as text for context_units, as it is sent: a mark its mark (。 for . in full width;
     lit_keys: the key as typed, half-width punctuation - abc.def is one run then), a key string picked from the bar
@@ -1601,19 +1810,38 @@ def _gap_text(t, lit_keys=False):
     return t.value if t.kind in ("fix", "lit") else t.raw
 
 
-def _gap_texts(tokens, lit_keys=False):
-    """Each run of syllables' first token (id) -> the text of the tokens between the run before it (or the buffer's
-    start) and it, as sent (_gap_text)."""
-    texts, between, prev_zh = {}, [], False
+def _gap_tokens(tokens):
+    """Each run of syllables' first token (id) -> the tokens between the run before it (or the buffer's start) and it."""
+    gaps, between, prev_zh = {}, [], False
     for t in tokens:
         if t.kind == "zh":
             if not prev_zh:
-                texts[id(t)] = "".join(between)
+                gaps[id(t)] = between
             between, prev_zh = [], True
         else:
-            between.append(_gap_text(t, lit_keys))
+            between.append(t)
             prev_zh = False
-    return texts
+    return gaps
+
+
+def _gap_texts(tokens, lit_keys=False):
+    """Each run of syllables' first token (id) -> the text of the tokens between the run before it (or the buffer's
+    start) and it, as sent (_gap_text)."""
+    return {k: "".join(_gap_text(t, lit_keys) for t in v) for k, v in _gap_tokens(tokens).items()}
+
+
+def _numbers_applied(tokens, numbers):
+    """tokens with the syllables in numbers (ids) as English digits, joined to digits right before them (as the
+    corrections leave them: 817 one token)."""
+    out = []
+    for t in tokens:
+        if id(t) not in numbers:
+            out.append(t)
+        elif out and out[-1].kind == "en" and out[-1].raw.isdigit() and out[-1].start + len(out[-1].raw) == t.start:
+            out[-1] = Token("en", out[-1].raw + t.raw, out[-1].raw + t.raw, out[-1].start)
+        else:
+            out.append(Token("en", t.raw, t.raw, t.start))
+    return out
 
 
 def _gap_marks(tokens, lit_keys=False):
@@ -1630,6 +1858,21 @@ def _lm_weight(lm):
 
 def _knows_english(lm):
     return getattr(getattr(lm, "lm", None), "knows_english", False)
+
+
+def _knows_boundaries(lm):
+    """#48 version B: the model reads pauses and ends (engine/lm_next.py: its vocabulary ends with the two marks)."""
+    return getattr(getattr(lm, "lm", None), "knows_boundaries", False)
+
+
+def _text_units(units):
+    """#48: how many of units are text - the marks of a pause or an end not counted (_split_by_model's length)."""
+    return sum(1 for u in units if u not in (PAUSE_MARK, END_MARK))
+
+
+def _sent_joined(sent):
+    """Composer._sent_text as one text: an Enter as ENTER_MARK (#48)."""
+    return "".join(ENTER_MARK if s is None else s for s in sent)
 
 
 # #55: where English ends, asked of a model that knows English (docs/superpowers/items/55-model-assisted-split.md): the
@@ -1684,7 +1927,8 @@ def _letters(text):
     return text.isascii() and text.isalpha()
 
 
-def convert(readings, lexicon, user=None, overrides=None, bigram=None, prev_word=None, lm=None, alone=None, lead=None):
+def convert(readings, lexicon, user=None, overrides=None, bigram=None, prev_word=None, lm=None, alone=None, lead=None,
+            apart=False):
     """Best phrase sequence for a syllable run.
 
     Beam search over (position, previous phrase) so that context counts:
@@ -1696,14 +1940,36 @@ def convert(readings, lexicon, user=None, overrides=None, bigram=None, prev_word
     then); None: if the run is one syllable.
     lead: the character usually typed right after the English word just before the run, for its first
     syllable (Composer._after_english_char), or None.
+    apart: the one syllable is set apart by spaces or marks (#108): a character picked STRONG_PICKS times counts in
+    full, as alone.
     Returns [(start, length, phrase)].
     """
     overrides = overrides or {}
-    ends, options, full = _search(readings, lexicon, user, overrides, bigram, prev_word, alone, lead=lead)
+    # #99 (the user 2026-12-01, E''): where the memory holds two writings of a reading (再做 4, 在做 1), a learned word of it
+    # that starts inside a word the run has without the memory (正在｜做) gets no pick bonus there - the context decides
+    # (正在做, not 政再做); a reading learned one way only keeps its bonus (前文 of 沒前文 across 沒錢, 想用 across 是想, 再做事
+    # starting there), but not a word reaching such a place from the left (findings #412: 你再 of 你在｜做什麼). The run
+    # without the memory only when such a reading is in it (_split_memory).
+    cut = _NO_CUT
+    if user is not None and len(readings) > 2 and _split_memory(readings, user):
+        free = _search(readings, lexicon, None, overrides, bigram, prev_word, alone, lead=lead, apart=apart)[0]
+        if free:
+            free_path = max(free.values(), key=lambda v: v[0])[1]
+            inside = frozenset(k for s, l, _ in free_path if l > 1 for k in range(s + 1, s + l))
+            chars = [None] * len(readings)
+            for s, l, p in free_path:
+                if len(p) == l:
+                    chars[s:s + l] = list(p)
+            amb = frozenset(k for k in inside if any(_learned_writings(user, "-".join(readings[k:k + l])) > 1
+                                                     for l in range(2, min(MAX_PHRASE_LEN, len(readings) - k) + 1)))
+            cut = _Cut(inside, chars, amb)
+    ends, options, full = _search(readings, lexicon, user, overrides, bigram, prev_word, alone, lead=lead, apart=apart,
+                                  cut=cut)
     if not ends:
         # a syllable no character has, only a word of the personal dictionary (ㄅㄧㄤˇ of 電餅), typed
         # outside that word: it stays zhuyin and the rest is written around it
-        ends, options, full = _search(readings, lexicon, user, overrides, bigram, prev_word, alone, True, lead=lead)
+        ends, options, full = _search(readings, lexicon, user, overrides, bigram, prev_word, alone, True, lead=lead,
+                                      apart=apart, cut=cut)
     if not ends:  # (a pick that no longer reads so)
         return [(i, 1, readings[i]) for i in range(len(readings))]
     score, path = max(ends.values(), key=lambda v: v[0])
@@ -1711,6 +1977,14 @@ def convert(readings, lexicon, user=None, overrides=None, bigram=None, prev_word
     if lm is None or len(readings) < 2:  # (one syllable: the model sees only <s>, the user's 妳 would lose)
         return path
     return _with_lm(score, path, readings, lexicon, user, overrides, bigram, prev_word, options, full, lm)
+
+
+LEARNED_LM_MARGIN = None  # #91 (being measured; None = as before): a learned word of two syllables or more (not one of
+                          # the personal dictionary, not around a pick) may be replaced in _with_lm by a hypothesis that
+                          # wins and that the model reads at least this much better (log10) - 權利 after 權力 was learned
+LEARNED_LM_EVEN = False  # #91 (being measured, with LEARNED_LM_MARGIN): such a hypothesis gets back the pick bonus of the
+                         # learned words it replaces (both writings judged without the learning, roughly: the bonus is
+                         # mixed with the corpus count inside the unigram) - only when the model reads it that much better
 
 
 def _taught(key, phrase, user):
@@ -1752,12 +2026,18 @@ def _with_lm(score, path, readings, lexicon, user, overrides, bigram, prev_word,
     text = "".join(p for _, _, p in path)
     if len(text) != n:  # (one character per syllable, or the model cannot read it)
         return path
-    # (and a word around a pick: 適時 for 時 picked in 事實, which 事 + 時 would carry the pick too)
-    kept = [(i, l, p) for i, l, p in path if l > 1 and (_taught("-".join(readings[i:i + l]), p, user)
-                                                         or any(a < i + l and i < a + b for a, b in overrides))]
+
+    def held(i, l, p):  # (and a word around a pick: 適時 for 時 picked in 事實, which 事 + 時 would carry the pick too)
+        key = "-".join(readings[i:i + l])
+        if any(a < i + l and i < a + b for a, b in overrides) or (user is not None and p in user.custom.get(key, ())):
+            return True
+        return LEARNED_LM_MARGIN is None and _taught(key, p, user)
+    kept = [(i, l, p) for i, l, p in path if l > 1 and held(i, l, p)]
+    soft = [(i, l, p) for i, l, p in path if l > 1 and LEARNED_LM_MARGIN is not None and not held(i, l, p)
+            and _taught("-".join(readings[i:i + l]), p, user)]  # (#91: learned words the model may replace)
     weight = _lm_weight(lm)
-    best, best_score = path, score + weight * (lm.text_score(text, readings) / (1024 * LN10)) + \
-        WORD_BONUS * _word_chars(path, bigram)
+    base_lm = lm.text_score(text, readings) / (1024 * LN10)
+    best, best_score = path, score + weight * base_lm + WORD_BONUS * _word_chars(path, bigram)
     seen = {text}
     for s, hyp in nbest(readings, options, bigram, prev_word, NBEST_K, NBEST_N):
         hyp = repick(hyp, readings, lexicon, options, full, user, bigram, prev_word, overrides, True)
@@ -1767,16 +2047,41 @@ def _with_lm(score, path, readings, lexicon, user, overrides, bigram, prev_word,
         seen.add(text)
         if len(text) != n or any(text[i:i + l] != p for i, l, p in kept):
             continue
-        s = s + weight * (lm.text_score(text, readings) / (1024 * LN10)) + WORD_BONUS * _word_chars(hyp, bigram)
+        hyp_lm = lm.text_score(text, readings) / (1024 * LN10)
+        s = s + weight * hyp_lm + WORD_BONUS * _word_chars(hyp, bigram)
+        replaced = [(i, l, p) for i, l, p in soft if text[i:i + l] != p]
+        if replaced and hyp_lm - base_lm < LEARNED_LM_MARGIN:
+            continue
+        if replaced and LEARNED_LM_EVEN:
+            s += sum(user.pick_bonus("-".join(readings[i:i + l]), p) for i, l, p in replaced)
         if s > best_score:
             best, best_score = hyp, s
     return _refine(best, readings, lexicon, overrides, bigram, prev_word, options, lm)
 
 
+def _model_tier(lm):
+    """The tier the model was loaded for (engine/lm.py load / load_file set it): _refine's and #24's parameters are the
+    tier's. A model without one stops here instead of silently taking light's (2026-12-04: a probe built NextLM(path)
+    itself, and a day of plus measurements ran with light's refine parameters)."""
+    model = getattr(lm, "lm", None)
+    tier = getattr(model, "tier", None)
+    if tier is None:
+        raise RuntimeError("the language model has no tier: load it with engine.lm.load() or engine.lm.load_file(path, "
+                           "tier) - _refine and REFINE_ZAI read their parameters by it")
+    # (and the tier is the one its file records - a version 1 model is light's, a DLM2 file the tier it records, None for
+    # version 2: a tier set by hand on another tier's model stops too; load_file checks the same when it reads one -
+    # the user 2026-12-04 「兩個都做」)
+    recorded = getattr(model, "file_tier", "light")
+    if tier in ("light", "plus", "max") and recorded != tier:
+        raise RuntimeError(f"the language model runs as {tier} but its file records {recorded}: load it with "
+                           f"engine.lm.load_file(path, tier), which refuses another tier's file")
+    return tier
+
+
 def _refine(path, readings, lexicon, overrides, bigram, prev_word, options, lm):
     """path with its single-character places that the model reads far better with another character of the syllable
     changed (REFINE; a pick's place never)."""
-    w, m = REFINE.get(getattr(getattr(lm, "lm", None), "tier", "light"), (None, None))
+    w, m = REFINE.get(_model_tier(lm), (None, None))
     text = "".join(p for _, _, p in path)
     if w is None or len(text) != len(readings):
         return path
@@ -1789,7 +2094,7 @@ def _refine(path, readings, lexicon, overrides, bigram, prev_word, options, lm):
                 u = unigram
             if u is None:
                 return None
-            s += (context_transition if i == 0 else transition)(bigram, prev, p, u)
+            s += _edge(options, i == 0, bigram, prev, i, l, p, u)
             prev = p
         return s + WORD_BONUS * _word_chars(hyp, bigram)
     base_own = own(path)
@@ -1821,7 +2126,7 @@ def _refine(path, readings, lexicon, overrides, bigram, prev_word, options, lm):
                 best[i] = (v, ch)
     # 在 and 再 (#24): at a single-character place written either (and left so above), the tier's own rule decides between
     # them - 再 when d + w·u > θ, d and u of 再 against 在 (REFINE_ZAI)
-    zw, theta, theta0 = REFINE_ZAI.get(getattr(getattr(lm, "lm", None), "tier", "light"), (None, None, None))
+    zw, theta, theta0 = REFINE_ZAI.get(_model_tier(lm), (None, None, None))
     for j, (i, l, p) in enumerate(path if zw is not None else ()):
         if l != 1 or p not in ("在", "再") or best.get(i, (0, p))[1] not in ("在", "再") or \
                 any(a <= i < a + b for a, b in overrides):
@@ -1861,7 +2166,7 @@ def nbest(readings, options, bigram, prev_word, k, n):
             for phrase, unigram in cands:
                 lst = nxt.setdefault(phrase, [])
                 for prev, hyps in beam:
-                    t = (context_transition if i == 0 else transition)(bigram, prev, phrase, unigram)
+                    t = _edge(options, i == 0, bigram, prev, i, l, phrase, unigram)
                     for score, path in hyps:
                         lst.append((score + t, path + [(i, l, phrase)]))
                 lst.sort(key=lambda h: -h[0])
@@ -1914,11 +2219,92 @@ def inherited_best(rds, phrase, user):
     return best[n]
 
 
-def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, bare=False, lead=None, pick_bonus=1000.0):
+class _Cut(frozenset):
+    """convert's cut (#99 E''): the syllables inside a word of the run without the memory; chars: that run's character at
+    each syllable (None where its word is not one character a syllable); amb: the syllables of the cut where a reading
+    with two writings learned starts (findings #412)."""
+
+    def __new__(cls, inside=(), chars=(), amb=()):
+        self = super().__new__(cls, inside)
+        self.chars, self.amb = list(chars), frozenset(amb)
+        return self
+
+
+_NO_CUT = _Cut()
+
+
+def _picked_part(user, rds, p):
+    """What the memory adds to phrase p at readings rds in _search: its own picks, and for 3 syllables or more what it
+    inherits of the learned words inside it (inherited_bonus, added to its candidate score) - taken off together where
+    #99 E'' leaves a place to the context, from a learned word (findings #415: 現在做 kept 現在's part)."""
+    return user.pick_bonus("-".join(rds), p) + (inherited_bonus(rds, p, user) if len(rds) >= 3 else 0.0)
+
+
+def _learned_writings(user, key):
+    """How many writings of reading key the user learned (a whole pick at least, UserModel.learned)."""
+    return sum(1 for p in user.phrases.get(key, ()) if user.learned(key, p))
+
+
+def _split_memory(readings, user):
+    """Some reading of two syllables or more, starting after the first syllable, has two writings or more learned (再做 4,
+    在做 1): convert's E'' (#99) can apply only there."""
+    n = len(readings)
+    for i in range(1, n - 1):
+        for l in range(2, min(MAX_PHRASE_LEN, n - i) + 1):
+            if _learned_writings(user, "-".join(readings[i:i + l])) > 1:
+                return True
+    return False
+
+
+class _Options(dict):
+    """_search's options, (i, l) -> [(phrase, unigram)]. Every score of a path - the search, the n-best, repick, _refine -
+    goes through _edge, so all of them score a path the same way. readings, shared: the run's syllables and the
+    (reading, phrase) whose pair term
+    carries the reading's share (Lexicon.shared_readings, #106) - for any candidate of a span, listed or one the model
+    tries beyond the list (_refine), as the evaluations measured it."""
+    readings = ()
+    shared = frozenset()
+    shared_index = {}  # (phrase -> its readings in shared: _shared_index)
+
+
+_SHARED_INDEXES = {}  # id of a Lexicon.shared_readings -> (it, its index): _shared_index
+
+
+def _shared_index(shared):
+    """shared's pairs by phrase: phrase -> the readings ("-"-joined) whose pair term carries their share - _edge looks the
+    phrase up first and joins no syllables for one with none (most edges: 3.3.2 had every edge join them, 9-11% slower
+    a key). Kept per set (the reading share off for a while swaps another in: Composer._keep_before)."""
+    hit = _SHARED_INDEXES.get(id(shared))
+    if hit is None or hit[0] is not shared:
+        if len(_SHARED_INDEXES) >= 4:
+            _SHARED_INDEXES.clear()
+        index = {}
+        for reading, phrase in shared:
+            index.setdefault(phrase, set()).add(reading)
+        hit = _SHARED_INDEXES[id(shared)] = (shared, index)
+    return hit[1]
+
+
+def _edge(options, first, bigram, prev, i, l, phrase, unigram):
+    """(context_)transition of phrase at (i, l) after prev; for those options.shared names, the pair term with the
+    reading's share - its unigram here less the corpus's (#106: 是 + ㄋㄚˇ was all of 是那)."""
+    share = 0.0
+    readings_here = options.shared_index.get(phrase) if isinstance(options, _Options) and options.shared and \
+        bigram is not None and prev else None
+    if readings_here and (options.readings[i] if l == 1 else "-".join(options.readings[i:i + l])) in readings_here:
+        u = bigram.unigram(phrase)
+        if u is not None:
+            share = min(0.0, unigram - u)
+    return (context_transition if first else transition)(bigram, prev, phrase, unigram, share)
+
+
+def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, bare=False, lead=None, pick_bonus=1000.0,
+            apart=False, cut=_NO_CUT):
     """convert's beam search: ({last phrase: (score, path)} at the end, options, full). alone: the
     syllable is all that is typed (None: a run of one syllable). bare: a syllable with no character
     is written as its zhuyin (NO_CHAR_SCORE) instead of ending every path there. pick_bonus: what a phrase
-    gets for each pick it writes (run_score: none, the paths writing them alone scored as they are, #60)."""
+    gets for each pick it writes (run_score: none, the paths writing them alone scored as they are, #60). cut: a _Cut,
+    the run without the memory (convert's E'', #99)."""
     n = len(readings)
     alone = n == 1 if alone is None else alone
     overrides = overrides or {}
@@ -1928,7 +2314,7 @@ def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, b
             if 0 <= k < n:
                 locked[k] = (s, l)
 
-    options = {}  # (i, l) -> [(phrase, unigram)]
+    options = _Options()  # (i, l) -> [(phrase, unigram)]
     full = {}     # (i, 1) -> [(char, unigram)] before single_scores: to choose among homophones
     for i in range(n):
         for l in range(1, min(MAX_PHRASE_LEN, n - i) + 1):
@@ -1952,7 +2338,8 @@ def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, b
                 # taught of it - typed on its own the whole bonus, in a sentence place_weight
                 r = readings[i]
                 options[span] = [(p, corpus_unigram(bigram, lexicon, p, s - user.bonus(r, p)) +
-                                  (user.bonus(r, p) if alone else place_weight(r, p, user)))
+                                  (user.bonus(r, p) if alone or (apart and user.phrase_count(r, p) >= STRONG_PICKS)
+                                   else place_weight(r, p, user)))
                                  for p, s in cands[:PER_SPAN]]
                 full[span] = options[span]
                 options[span] = single_scores(r, options[span], lexicon, user, bigram)
@@ -1995,6 +2382,29 @@ def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, b
                             if over:
                                 held[p2] = max(before[p2], min(u2, min(over) - 0.01))
                         options[span] = [(p, held.get(p, u)) for p, u in options[span]]
+                if user and l >= 2 and i in cut and span not in overrides and not inside:
+                    # (#99 E'': it starts inside a word the run has without the memory (convert's cut) and the memory holds
+                    # two writings of the reading or more (再做 4, 在做 1) - no pick bonus here, the context decides; the
+                    # picks' part only: a word of 個人詞庫 keeps its own, findings #409)
+                    if _learned_writings(user, "-".join(readings[i:i + l])) > 1:
+                        made = dict(cands[:PER_SPAN])
+                        options[span] = [(p, corpus_unigram(bigram, lexicon, p, made[p] - _picked_part(user, readings[i:i + l], p))
+                                          if p in made and user.pick_bonus("-".join(readings[i:i + l]), p) > 0 else u)
+                                         for p, u in options[span]]
+                if (user and l >= 2 and span not in overrides and not inside
+                        and any(i < q < i + l for q in cut.amb)):
+                    # (findings #412: a learned word reaching such a place from the left - 你再 over 你在｜做什麼 with
+                    # 再做／在做 learned - gets no pick bonus either, or with the bonus of 在做 gone it writes 你再做什麼;
+                    # unless it is what the run without the memory writes there, between that run's word boundaries
+                    # (findings #414: 現在 of 現在｜做事 keeps its own; 現在做, ending inside 做事, does not))
+                    # (a syllable whose word in that run is not one character a syllable has none there: "\0", which no
+                    # writing matches - findings #418)
+                    keep = ("".join(c or "\0" for c in cut.chars[i:i + l])
+                            if i not in cut and (i + l) not in cut else None)
+                    made = dict(cands[:PER_SPAN])
+                    options[span] = [(p, corpus_unigram(bigram, lexicon, p, made[p] - _picked_part(user, readings[i:i + l], p))
+                                      if p in made and p != keep and user.pick_bonus("-".join(readings[i:i + l]), p) > 0 else u)
+                                     for p, u in options[span]]
             elif bare and l == 1 and span not in overrides and not inside:
                 options[span] = [(readings[i], NO_CHAR_SCORE)]
             if lead and i == 0 and span in options and span not in overrides and not inside:
@@ -2003,6 +2413,9 @@ def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, b
                 if span in full:
                     full[span] = [(p, u + LEAD_BONUS if p[:1] == lead else u) for p, u in full[span]]
 
+    options.readings = readings  # (#106: for the reading share in _edge)
+    options.shared = getattr(lexicon, "shared_readings", None) or frozenset()
+    options.shared_index = _shared_index(options.shared) if options.shared else {}
     # states[i]: {last phrase: (score, path)}
     states = [dict() for _ in range(n + 1)]
     states[0][prev_word] = (0.0, [])
@@ -2017,7 +2430,7 @@ def _search(readings, lexicon, user, overrides, bigram, prev_word, alone=None, b
             nxt = states[i + l]
             for phrase, unigram in cands:
                 for prev, (score, path) in beam:
-                    c = score + (context_transition if i == 0 else transition)(bigram, prev, phrase, unigram)
+                    c = score + _edge(options, i == 0, bigram, prev, i, l, phrase, unigram)
                     if phrase not in nxt or c > nxt[phrase][0]:
                         nxt[phrase] = (c, path + [(i, l, phrase)])
     return states[n], options, full
@@ -2142,8 +2555,15 @@ def repick(path, readings, lexicon, options, full, user, bigram, prev_word, over
     path = list(path)
     strong = {}
 
-    def char_bonus(i, l, p):
+    def char_bonus(i, l, p, phrase=None):
         if len(p) != l:
+            return 0.0
+        if phrase is not None and p != phrase and len(phrase) == l and not all(
+                a == b or preference(readings[i + j], a, lexicon, user) > preference(readings[i + j], b, lexicon, user)
+                for j, (a, b) in enumerate(zip(p, phrase))):
+            # (#113, the user 2026-12-01: a homophone word gets the user's preference of its characters only when every
+            # character it writes otherwise than the phrase is one the user prefers - 謝謝妳 for 謝謝你; not 加里 for
+            # 家裡 with 加 picked 5 times: 里 is no preference, and 家裡 was written 加里, 家族 加足, 家具 加劇)
             return 0.0
         return sum(preference(readings[i + j], ch, lexicon, user) for j, ch in enumerate(p))
 
@@ -2158,7 +2578,7 @@ def repick(path, readings, lexicon, options, full, user, bigram, prev_word, over
             cands = full[(i, l)]
         elif l > 1 and (i, l) in options:
             # (what the user prefers of each character: 謝謝妳 over 謝謝你; not 全不 for 全部)
-            cands = [(p, u + char_bonus(i, l, p)) for p, u in options[(i, l)]]
+            cands = [(p, u + char_bonus(i, l, p, phrase)) for p, u in options[(i, l)]]
             key = "-".join(readings[i:i + l])
             # (a name of data/names.txt is written as listed: 像 picked for good made 日向雛田 日像雛田,
             # 相馬直樹 像馬直樹 - reported 2026-11-09)
@@ -2172,7 +2592,7 @@ def repick(path, readings, lexicon, options, full, user, bigram, prev_word, over
                 if variant != phrase and all(p != variant for p, _ in cands) and \
                         variant_is_written(readings[i:i + l], phrase, variant, user, bigram, lexicon):
                     u = next(u for p, u in options[(i, l)] if p == phrase)
-                    cands.append((variant, u + char_bonus(i, l, variant)))
+                    cands.append((variant, u + char_bonus(i, l, variant, phrase)))
             # (of two words the user picked, the one picked more, not the homophones' bonus:
             # 他說 and 她說 picked as often stay 他說; a word not picked competes as before, 我再
             # for a 我在 picked once in 我再來; one in the personal dictionary always)
@@ -2188,12 +2608,12 @@ def repick(path, readings, lexicon, options, full, user, bigram, prev_word, over
         after = None
         if k + 1 < len(path):
             ni, nl, nphrase = path[k + 1]
-            after = (nphrase, next(u for p, u in options[(ni, nl)] if p == nphrase))
+            after = (ni, nl, nphrase, next(u for p, u in options[(ni, nl)] if p == nphrase))
         best, best_score = phrase, None
         for p, u in cands:
-            score = (context_transition if k == 0 else transition)(bigram, prev, p, u)
+            score = _edge(options, k == 0, bigram, prev, i, l, p, u)
             if after:
-                score += transition(bigram, p, after[0], after[1])
+                score += _edge(options, False, bigram, p, *after)
             if best_score is None or score > best_score:
                 best, best_score = p, score
         path[k] = (i, l, best)
@@ -2422,12 +2842,12 @@ class Composer:
         return word_sid(self.ja.d, self.ja.bigram, path[-1])
 
     def _ja_text(self, t):
+        from .ja_composer import half_marks, to_katakana
         if self.ja_lock != "auto":  # (a kana lock: the kana as typed, no conversion)
-            from .ja_composer import to_katakana
             kana, pending, spaces = self._ja_piece(t)
-            return (kana if self.ja_lock == "hira" else to_katakana(kana)) + pending + spaces
+            return half_marks(kana if self.ja_lock == "hira" else to_katakana(kana), self.config) + pending + spaces
         kana, pending, spaces, path = self._ja_path(t)
-        return "".join(n.surface for n in path) + pending + spaces
+        return half_marks("".join(n.surface for n in path), self.config) + pending + spaces  # (#112)
 
     def _ja_token(self):
         """The romaji token the caret is in or before (the last one at the end), or None."""
@@ -2439,7 +2859,7 @@ class Composer:
     def _ja_candidates(self):
         """↓ on a romaji token: the candidates of its 文節 at the caret (the last at the end), as 純日文's
         (ja_composer.candidates_for)."""
-        from .ja_composer import JaComposer, Segment
+        from .ja_composer import JaComposer, Segment, half_marks
         t = self._ja_token()
         if t is None:
             return [], []
@@ -2464,12 +2884,12 @@ class Composer:
                 t is self.tokens[-1] and any((x.begin, x.end) == p[:2] for x in self._ja_pins_of(t, kana)):
             for ph in p[2]:
                 text = jc._shown(ph)
-                if text != seg.surface and text not in labels:
-                    labels.append(text)
+                if text != seg.surface and half_marks(text, self.config) not in labels:
+                    labels.append(half_marks(text, self.config))  # (#112: the marks in the width chosen, findings #392)
                     actions.append(("ja", t.start, kana, None, (seg.begin, seg.end, ph, p[2])))
         for text, pin in pairs:
-            if text not in labels:
-                labels.append(text)
+            if half_marks(text, self.config) not in labels:
+                labels.append(half_marks(text, self.config))
                 actions.append(("ja", t.start, kana, pin))
         return labels, actions
 
@@ -2495,10 +2915,14 @@ class Composer:
         self.context_word = None    # last Chinese phrase committed, for the bigram
         self._ja_context = -1       # 中日混打 (#36 plan 5): the last Japanese word sent (its bigram number), -1 none
         self._ja_sent = False       # ...what was sent last ended in Japanese: a mark alone is the Japanese side (#186, #189)
+        self._sent_side = None      # 標點跟著前面的字 (#112): the side of the last character sent ("zh" "en" "ja"), None: unknown
+        self._sent_tail = ""        # #98: the last character sent when Chinese (the left neighbour at the buffer's start)
+        self._sent_open = ""        # #112 (findings #394): the opening brackets sent and not closed yet, the last last
         self._ja_lm_context = ""    # ...the units of the last Japanese sent, the model's context (plan 5b)
         self.lm_context = ""        # 接續前文選字 (#37): the Chinese just sent (Traditional, the last LM_CONTEXT_MAX)
         self._run_contexts = {}     # run start -> what the model read before it, as shown (_convert_all; #51)
         self.lm_units = ""          # ...the same as units (context_units: EN_MARK too), for a model that knows English
+        self._sent_text = []        # ...the text sent as shown, an Enter as None, for a model that reads the marks (#48)
         self.after_english = False  # last commit ended with an English word
         self.commit = ""
         self.last_commit = None     # what undo_commit() can bring back
@@ -2510,18 +2934,50 @@ class Composer:
         changed: the front end checks it): the model reads no context until something is sent again."""
         self.lm_context = ""
         self.lm_units = ""
+        self._sent_text = []  # (#48)
         self._ja_context = -1  # (中日混打's Japanese context too)
         self._ja_sent = False
+        self._sent_side = None  # (#112: what is before the caret is not known)
+        self._sent_tail = ""  # (#98)
+        self._sent_open = ""  # (#112, findings #394)
         self._ja_lm_context = ""
 
-    def _sent(self, phrases, units=None):
+    def _sent(self, phrases, units=None, text=None):
         """The Traditional phrases of what was just sent: their Chinese characters go into lm_context (#37); units:
-        what was sent as context_units (#41), else those of the phrases."""
+        what was sent as context_units (#41), else those of the phrases; text: what was sent as shown, Traditional
+        (#48: _token_text), else the phrases."""
         phrases = list(phrases)
         self.lm_context = (self.lm_context + "".join(ch for p in phrases for ch in p if is_han(ch)))[-LM_CONTEXT_MAX:]
         if units is None:
             units = context_units("".join(phrases))
         self.lm_units = (self.lm_units + units)[-LM_CONTEXT_MAX:]
+        self._sent_add("".join(phrases) if text is None else text)
+
+    def _sent_add(self, text):
+        """#48 version B (consult 48-boundary-engine): text sent, kept as shown - None for an Enter, read as ；- for a
+        model that reads the marks, which gets it encoded whole each time (boundary_units: the last units of it). A
+        pasted line break starts it again (boundary_units joins lines). Kept short by whole sends from the front, never
+        under LM_CONTEXT_MAX + 2 units."""
+        if text is not None and "\n" in text:
+            self._sent_text, text = [], text.rsplit("\n", 1)[-1]
+        self._sent_text.append(text)
+        sent = self._sent_text
+        if sum(len(s or "") for s in sent) <= SENT_TEXT_KEEP:
+            return
+        # (the shortest tail of whole sends holding LM_CONTEXT_MAX + 2 units: dropping whole sends from the front leaves
+        # units that end the whole's - code-reviewer, findings #456 - so the tail is encoded a few times, its length
+        # doubled each time, not the rest once for every send dropped)
+        need, keep = SENT_TEXT_KEEP // 4, len(sent)
+        while True:
+            chars = 0
+            keep = len(sent)
+            while keep > 0 and chars < need:
+                keep -= 1
+                chars += len(sent[keep] or "")
+            if keep == 0 or len(boundary_units(_sent_joined(sent[keep:]))) >= LM_CONTEXT_MAX + 2:
+                break
+            need *= 2
+        del sent[:keep]
 
     def _token_units(self, end=None):
         """context_units of the buffer's tokens before raw offset end (all: None): the syllables their phrases
@@ -2543,9 +2999,68 @@ class Composer:
                 parts.append(_gap_text(t, lit_keys))
         return context_units("".join(parts))
 
+    def _token_text(self, end=None, segments=None):
+        """#48 version B: the buffer's tokens before raw offset end (all: None) as text, the syllables their phrases
+        (Traditional, whole at their first syllable, as _token_units; segments: (start, length, phrase) in place of
+        self.segments), the punctuation as shown (_lit_shown: its width, 標點跟著前面的字, 標點記憶) - a model reading
+        the marks must see the 。 shown, not the . typed (consult 48-boundary-engine: Neon's F1, Codex's F2)."""
+        parts = []
+        phrase_at = {s: p for s, _, p in (self.segments if segments is None else segments)}
+        idx = 0
+        for t in self.tokens:
+            if end is not None and t.start >= end:
+                break
+            if t.kind == "zh":
+                parts.append(phrase_at.get(idx, ""))
+                idx += 1
+            else:
+                parts.append(self._shown_text(t))
+        return "".join(parts)
+
+    def _shown_text(self, t):
+        """#48: a token that is no syllable as shown - a key being typed as its preview, punctuation as _lit_shown
+        has it, the others as sent (_gap_text)."""
+        if t.kind == "partial":
+            return t.value if self.config.preview == "zhuyin" else t.raw
+        if t.kind == "lit":
+            return self._lit_shown(t)
+        return _gap_text(t)
+
+    def _shown_in(self, tokens):
+        """#48 (findings #458, #459): _shown_text read against tokens - a trial of tokenize, not self.tokens yet: a
+        mark's neighbours (標點跟著前面的字, 中日混打) are found there, by identity."""
+        def shown(t):
+            saved, self.tokens = self.tokens, tokens
+            try:
+                return self._shown_text(t)
+            finally:
+                self.tokens = saved
+        return shown
+
+    def _boundary_context(self, before=""):
+        """#48 version B: what a model reading the marks gets before a run - the text sent (while 接續前文選字 is on,
+        an Enter as ENTER_MARK) and before: the buffer's text before the run - encoded whole with a Chinese character
+        right after it (boundary_units), the last _context_len() units (consult 48-boundary-engine: encode all, take
+        the last N)."""
+        sent = _sent_joined(self._sent_text) if self.config.lm_context else ""
+        return "".join(boundary_units(sent + before, right_han=True))[-self._context_len():]
+
+    def _check_bound(self):
+        """#48 (findings #454): what 注音自動校正 reads before a run for a model reading the marks, as convert reads it -
+        (the text sent while 接續前文選字 is on, _shown_in: _check_corrections shows the tokens before the run as
+        _token_text does and encodes the text whole); None for any other model."""
+        if not _knows_boundaries(self._lm()):
+            return None
+        return _sent_joined(self._sent_text) if self.config.lm_context else "", self._shown_in
+
     def _lit_keys(self):
-        """Punctuation is sent as the key typed (half width, _lit_text), for what the model reads (#41)."""
-        return not self.config.full_width and self.config.punctuation == "half"
+        """Punctuation is sent as the key typed (half width, _lit_text), for what the model reads (#41); while
+        標點跟著前面的字 is on (#112), as English has its marks (what joins English to them: abc.def one run)."""
+        if self.config.full_width:
+            return False
+        if self.config.punct_follow:
+            return self.config.punct_after_en == "half"
+        return self.config.punctuation == "half"
 
     def _clear_input(self):
         self.raw = ""
@@ -2561,6 +3076,8 @@ class Composer:
         self.exact = set()      # raw offsets of syllables read as typed, not autocorrected (picked so)
         self._picks = None      # while _refresh reads the keys: the user's picks, for 注音自動校正 (#60)
         self._loose_words = []  # the words the pick's keeping left free, as shown then (_keep_before, #60)
+        self._context_held = {}  # #98 (findings #404): (raw offset, count) of a place noted -> (its key, the spelling),
+        #                          while a pick or the bar after it keeps it as shown (_hold_contexts)
         self.literal = set()    # raw offsets of numpad keys: always themselves
         self.caps = set()       # raw offsets of letters typed with Caps Lock on (shown in the other case)
         self.caps_lock = False  # Caps Lock was on for the last key
@@ -2572,6 +3089,9 @@ class Composer:
         # 標點記憶 (#83): start -> (end, the mark's default, what it showed before the user's first swap, "mem" typed
         # as remembered | "swap" swapped from its row | "partner" swapped as the other bracket of a pair)
         self.mark_from = {}
+        # (#97 findings #341) start of a closing bracket joined for a pair (Tab's, a closing key's, the symbol keyboard's)
+        # -> start of the opening bracket it was joined for
+        self.pair_from = {}
         self.replacements = []  # the bar above the text while the caret is before a character
         self._repl_actions = []
         self.repl_index = -1    # -1 = the bar is only shown; >= 0: in it (↑), this one highlighted
@@ -2602,8 +3122,10 @@ class Composer:
         if not self.config.simplified:
             self._drop_mainland_picks()
         listed, index = bool(self.candidates), self.cand_index
+        # (the same list again: a mark's row only if that was open - undo_commit's last word stays, findings #235)
+        end_mark = bool(self._cand_actions) and self._cand_actions[0][0] == "punct"
         self._refresh()
-        if listed and self._open_candidates():
+        if listed and self._open_candidates(end_mark):
             self.cand_index = min(index, len(self.candidates) - 1)
         return self.config.simplified
 
@@ -2644,6 +3166,7 @@ class Composer:
         self.tokens = self._tokens_with(self.chinese, self.forced)
         self._split_by_model([start for start, _ in old], pinned)
         self._picks = None
+        self.tokens = self._zhuyin_words(self.tokens)
         if self.table.autocorrect:
             for t in self.tokens:
                 pin = pinned.get(t.start)
@@ -2654,6 +3177,26 @@ class Composer:
                     t.value, t.orig, t.corrected = back
                     t.undone = False  # (the swap back: no longer one a pick undid, /code-review high)
         self.readings = [t.value for t in self.tokens if t.kind == "zh"]
+        spans = [(s, s + len(rds)) for s, rds, _ in self._custom_pins]
+        for sp in [sp for sp, v in self.overrides.items() if len(v) > 2 and v[3] == CUSTOM]:
+            if not any(a <= sp[0] and sp[0] + sp[1] <= b for a, b in spans):
+                del self.overrides[sp]  # (its word no longer read there - findings #336)
+        for s, rds, han in self._custom_pins:  # (#104: 個人詞庫's 醬ㄗ shows 醬 - findings #332)
+            self._pin_kept(s, rds, han)
+        starts = {t.start: t for t in self.tokens}  # (#97 findings #341: only the pairs still standing)
+        self.pair_from = {c: o for c, o in self.pair_from.items()
+                          if c in starts and starts[c].kind == "fix"
+                          and (o in starts or (o < len(self.raw) and self.raw[o] in OPEN_PAIR_KEYS))}  # (findings #346)
+        if self.config.punct_follow and not self.config.full_width:
+            # (#112 findings #395: a closing bracket Tab or the key joined follows its opening one's width - hello typed
+            # before 你（） made the opening one (, and the closing one stayed ）)
+            for c, o in self.pair_from.items():
+                closer, opener = starts[c], starts.get(o)
+                shown = self._shown_mark(opener) if opener is not None else None
+                want = (BRACKETS.get(shown) or HALF_PAIRS.get(shown)) if shown and shown != '"' else None
+                if want and want != closer.value and c in self.fixed:
+                    self.fixed[c] = (self.fixed[c][0], want)
+                    closer.value = want
         if self.caret is not None:  # (the keys may read differently now)
             self.caret = next((p for p in self._stops() if p >= self.caret), None)
         valid = {}
@@ -2661,17 +3204,20 @@ class Composer:
             s, l = span
             if tuple(self.readings[s:s + l]) == v[0]:
                 valid[span] = v
-        self.overrides = valid
+        self.overrides = {sp: v for sp, v in valid.items() if len(v) < 4 or v[3] != CONTEXT}  # (#98: made again below)
         self._put_back()
         self._drop_orphans()
         self.segments = self._convert_all()
+        if self._pin_contexts():  # (#98: a spelling learned with its neighbours, where they are: read again with it)
+            self.segments = self._convert_all()
+        self._note_contexts()  # (#98, findings #399: every place showing a remembered spelling, for a pick there)
         # (a Mainland word picked for a phrase no longer there: gone with it)
         here = {(s, l): p for s, l, p in self.segments}
         self.term_picks = {sp: v for sp, v in self.term_picks.items() if here.get(sp) == v[0]}
         self._render()
 
     def _drop_mainland_picks(self):
-        """Back to Traditional mode: a pick of a Mainland word the dictionary lacks (光驅, Simplified mode's only)
+        """Back to Traditional mode: a pick of a Mainland word the dictionary lacks (編程, Simplified mode's only)
         goes - Traditional mode has no such word: the text would turn to zhuyin and it would be learned there."""
         words = self.lexicon.script.mainland_words
         self.overrides = {sp: v for sp, v in self.overrides.items() if v[1] not in words}
@@ -2720,7 +3266,12 @@ class Composer:
         too) for a model that knows English (#41)."""
         if not self.config.lm_context:
             return ""
-        return self.lm_units if _knows_english(self._lm()) else self.lm_context
+        lm = self._lm()
+        if _knows_boundaries(lm):
+            # (#48: it reads the text sent through _boundary_context and _check_bound, encoded whole with the buffer's;
+            # nothing reads this - findings #462)
+            return ""
+        return self.lm_units if _knows_english(lm) else self.lm_context
 
     def _after_english_char(self, k, a):
         """The character usually typed right after the English word before tokens[k], syllable a, nothing between
@@ -2803,6 +3354,7 @@ class Composer:
         # the Chinese of the runs before it in the buffer, across English, digits and punctuation (#42). The word sent
         # last (prev) stays for the buffer's very start only.
         en = _knows_english(lm)
+        bound = _knows_boundaries(lm)  # (#48 version B: the context encoded whole, marks too: _boundary_context)
         gap = self._english_gaps() if en else {}  # (run start -> the EN_MARKs of what came before it)
         earlier = ""                              # (the runs before as units, en only)
         for a, b in runs:
@@ -2811,19 +3363,37 @@ class Composer:
             # (one syllable and no English word: punctuation, or the next syllable being typed, do
             # not make it a sentence - 輸, is as picked)
             alone = len(self.readings) == 1 and all(t.kind != "en" for t in self.tokens)
+            # (#108: one syllable set apart by spaces or marks - the buffer's edges too: a character picked STRONG_PICKS
+            # times counts in full there, as typed alone - one pick of 郝 turned 好,我 into 郝,我: findings #362, the
+            # user 2026-11-29 「選過 5 次以上才算」; the model still reads what comes before it)
+            apart = not alone and b - a == 1 and _set_apart(self.tokens, first_token[a])
             if en:
                 earlier += gap.get(a, "")
-            context = (self._run_context(out, earlier if en else None)) if lm is not None else ""
+            if lm is None:
+                context = ""
+            elif bound:  # (#48: the text sent and the buffer's before the run as shown, its pauses and ends too)
+                context = self._boundary_context(self._token_text(self.tokens[first_token[a]].start, out))
+            else:
+                context = self._run_context(out, earlier if en else None)
             run_lm = lm.view(context) if context else lm
             if shown:
                 self._run_contexts[a] = context
             lead = self._after_english_char(first_token[a], a)
-            for s, l, p in convert(self.readings[a:b], self.lexicon, self.user, ov, self.bigram, prev, run_lm, alone, lead):
+            for s, l, p in convert(self.readings[a:b], self.lexicon, self.user, ov, self.bigram, prev, run_lm, alone, lead,
+                                   apart):
                 out.append((a + s, l, p))
                 if en:
                     earlier += "".join(ch for ch in p if is_han(ch))
         self.runs = runs
         return out
+
+    def _settle_custom(self, upto):
+        """A pick keeps what shows before it (findings #340): 個人詞庫's kept characters (CUSTOM) up to syllable upto become
+        kept as a pick from the bar keeps them (BAR) - no longer gone with the word its pick may undo (醬ㄗ, 資 picked:
+        醬資); those after the pick stay the word's (findings #347: 你醬ㄗ, 妳 picked, then 落 for the ㄗ: 降落)."""
+        for sp, v in list(self.overrides.items()):
+            if len(v) > 2 and v[3] == CUSTOM and sp[0] + sp[1] <= upto:
+                self.overrides[sp] = v[:3] + (BAR,)
 
     def _settle_soft(self):
         """Before a pick (it looks at what is shown): a syllable picked from the bar whose character gave way to a word
@@ -2899,8 +3469,9 @@ class Composer:
                              if t.kind == "zh" and t.start < self.caret and t.start not in self._term_hidden)
         self.cursor = len(self.composition) if self.caret is None else self._tok_offset(self.caret)
         self._suggest()
-        if self.user.simplified and not (self._sugg_actions and self._sugg_actions[0][0] == "ja"):
-            # (shown in Simplified characters; what Tab takes is in _sugg_actions - not a Japanese hint, plan 6)
+        if self.user.simplified and not (self._sugg_actions and self._sugg_actions[0][0] in ("ja", "close")):
+            # (shown in Simplified characters; what Tab takes is in _sugg_actions - not a Japanese hint, plan 6, nor a
+            # closing bracket, #97: it owes nothing to the last word - findings #245)
             self.suggestions = [self.lexicon.script.to_simplified(s) for s in self.suggestions]
             last = self.segments[-1] if self.segments else None
             if last and self._shown_phrase(*last) != self.lexicon.script.to_simplified(last[2]):
@@ -2922,9 +3493,10 @@ class Composer:
             return keys
         return "".join(ch.swapcase() if start + k in self.caps else ch for k, ch in enumerate(keys))
 
-    def _lit_text(self, value, key):
-        """Punctuation and spaces in the width the user chose (key: what was typed), a mark as 標點記憶 has it (#83)."""
-        return self._remembered(self._lit_base(value, key))
+    def _lit_text(self, value, key, tok=None):
+        """Punctuation and spaces in the width the user chose (key: what was typed; tok: its token, #112), a mark as
+        標點記憶 has it (#83)."""
+        return self._remembered(self._lit_base(value, key, tok=tok))
 
     def _remembered(self, mark):
         """What a mark types by 標點記憶 (#83): the choice in effect for it (a closing bracket: the closing one of the
@@ -2939,15 +3511,92 @@ class Composer:
             return BRACKETS.get(choice, mark)
         return choice
 
-    def _lit_base(self, value, key):
-        """Punctuation and spaces in the width the user chose, before 標點記憶."""
+    def _lit_base(self, value, key, at=None, tok=None):
+        """Punctuation and spaces in the width the user chose, before 標點記憶: while 標點跟著前面的字 is on (#112) by
+        what is before the mark - its token tok, else one typed at raw offset at (the caret when None)."""
         if value == " ":
             return FULL_SPACE if self.config.space == "full" or self.config.full_width else " "
         if self.config.full_width:
             return value
-        if self.config.punctuation == "half":
-            return key  # the key as typed (, < ! _)
-        return value
+        if self.config.punct_follow:
+            if at is None:
+                at = tok.start if tok is not None else len(self.raw) if self.caret is None else self.caret
+            half = self._follow_half(at, tok, key)
+        else:
+            half = self.config.punctuation == "half"
+        return key if half else value  # (half: the key as typed - , < ! _)
+
+    def _follow_half(self, at, tok=None, key=None):
+        """#112 標點跟著前面的字 (the user 2026-11-30): a mark - token tok, or one typed at raw offset at - in half width?
+        By the nearest character before it, past spaces and marks: Chinese (簡體 and 注音文 too) punct_after_zh, English
+        and digits punct_after_en, Japanese (a romaji token) punct_after_ja; nothing typed before it: the side of what
+        was sent last (_sent_side), else Chinese. One joined to English on both sides, no space between (https://,
+        1,000, a@b.com, main.c), half whatever is set; a closing bracket key (key ) ] }) as the opening bracket it closes
+        (the user 2026-11-30, findings #388: 你（hello） - 你（hello) was no pair)."""
+        toks = self.tokens
+        k = next((i for i, t in enumerate(toks) if t is tok), None) if tok is not None else None
+        if k is not None:
+            before, after, end = toks[:k], toks[k + 1] if k + 1 < len(toks) else None, tok.start + len(tok.raw)
+        else:
+            k = next((i for i, t in enumerate(toks) if t.start >= at), len(toks))
+            before, after, end = toks[:k], toks[k] if k < len(toks) else None, at
+        prev = before[-1] if before else None
+        if prev is not None and after is not None and prev.start + len(prev.raw) == at and after.start == end \
+                and self._joins_english(prev, -1) and self._joins_english(after, 0):
+            return True
+        if key in (")", "]", "}"):
+            opening = self._open_bracket_before(before)
+            if opening is not None:
+                return opening in ("(", "[", "{")
+        side = next((s for s in (self._token_side(t) for t in reversed(before)) if s is not None), None)
+        if side is None:
+            side = self._sent_side or "zh"
+        if side == "ja" and self.ja is None:  # (日文 off since: no Japanese setting to go by)
+            side = "zh"
+        return {"zh": self.config.punct_after_zh, "en": self.config.punct_after_en,
+                "ja": self.config.punct_after_ja}[side] == "half"
+
+    def _joins_english(self, t, end):
+        """#112: token t is English typed straight next to a mark - no space at the end touching it (end: -1 its last,
+        0 its first; gj typed with one has it at its last: a mark after it is not joined, one before it is - youtube.com
+        with com's space was youtube。com); or keys that are a letter or digit where they touch it, an unfinished
+        syllable for now (main.c, findings #391)."""
+        if t.kind == "partial":
+            return bool(t.raw) and t.raw[end].isascii() and t.raw[end].isalnum()
+        return t.kind == "en" and not self._is_romaji(t) and bool(t.raw) and t.raw[end] != " "
+
+    def _open_bracket_before(self, before):
+        """#112 (findings #388): the opening bracket shown that a closing one typed after the tokens before closes - the
+        nearest one not closed yet, whatever its kind - or None."""
+        depth = 0
+        for t in reversed(before):  # (by their keys or text: the width of each asked for was twice as slow a closer,
+            if t.kind == "lit":     # findings #393 - only the one found is shown)
+                if t.raw in (")", "]", "}"):
+                    depth += 1
+                elif t.raw in ("(", "[", "{"):
+                    if depth == 0:
+                        return self._shown_mark(t)
+                    depth -= 1
+            elif t.kind == "fix" and t.value and t.value != '"':
+                if t.value in CLOSERS or t.value in ("]", "}"):
+                    depth += 1
+                elif t.value in BRACKETS or t.value in HALF_PAIRS:
+                    if depth == 0:
+                        return t.value
+                    depth -= 1
+        sent = self._sent_open  # (sent already and not closed, findings #394)
+        return sent[-1 - depth] if depth < len(sent) else None
+
+    def _token_side(self, t):
+        """#112: the side a token is on for the marks after it - "zh" (a syllable, 注音文 too), "en", "ja" (a romaji
+        token), or by what a key string picked from the bar or a pasted character shows - None for a space or a mark."""
+        if t.kind in ("zh", "partial"):
+            return "zh"
+        if t.kind == "en":  # (one of marks alone - $ ~ @ - is skipped as a mark, findings #389)
+            return "ja" if self._is_romaji(t) else _text_side(t.raw)
+        if t.kind == "fix":
+            return _text_side(t.value)
+        return None
 
     def _stops(self):
         """Raw offsets the caret can stop at: before each Chinese character, and
@@ -3027,6 +3676,7 @@ class Composer:
         before = sum(1 for t in self.tokens if t.kind == "zh" and t.start < p)
         self.overrides = {sp: v for sp, v in self.overrides.items() if sp[0] + sp[1] <= before}
         self.term_picks = {sp: v for sp, v in self.term_picks.items() if sp[0] + sp[1] <= before}  # (#32)
+        self._context_held = {k: v for k, v in getattr(self, "_context_held", {}).items() if k[0] < p}  # (#98, #404)
         self._forget_replaced(before)
         fixed = {}
         for a, (b, shown) in self.fixed.items():
@@ -3040,6 +3690,8 @@ class Composer:
         self.mark_from = {a if v[0] <= p else a + d: (v[0] if v[0] <= p else v[0] + d,) + v[1:]
                           for a, v in self.mark_from.items() if v[0] <= p or a >= q}
         self.pending = {x if x < p else x + d: v for x, v in self.pending.items() if not p <= x < q}
+        self.pair_from = {c if c < p else c + d: o if o < p else o + d for c, o in getattr(self, "pair_from", {}).items()
+                          if not p <= c < q and not p <= o < q}
         self.raw = self.raw[:p] + text + self.raw[q:]
         self.forced, self.chinese, self.breaks = move(self.forced), move(self.chinese), move(self.breaks)
         self.exact = move(self.exact)
@@ -3065,11 +3717,20 @@ class Composer:
             # (中日混打: no English completion after romaji; the Japanese piece at the end gets 純日文's prediction, #36 plan 6)
             if self._is_romaji(self.tokens[-1]) and not self.candidates and self.fill is None and \
                     self.symbol_page is None and self.caret is None:
+                # (#97, findings #246: [ right after romaji is the romaji's 「 - its closing bracket, as anywhere else)
+                close = BRACKETS.get(self.composition[-1:]) if self.raw.endswith("[") else None
+                if close and self.config.completion:
+                    self.suggestions, self._sugg_actions = [close], [("close", close)]
+                    return
                 self._ja_suggest(self.tokens[-1])
             return
         # (nor while the symbol keyboard is up - kept open, #49: Tab and → are its own then, nothing to take it with)
         if not self.config.completion or self.candidates or not self.raw or self.fill is not None or \
                 self.symbol_page is not None:
+            return
+        close = self._closing_bracket()
+        if close:  # (#97: right after an opening bracket, its closing one - inside a pair too, findings #254)
+            self.suggestions, self._sugg_actions = [close], [("close", close)]
             return
         if self.caret is not None:
             return  # (only at the end, like the ASUS IME: in the middle the bar is up)
@@ -3157,7 +3818,10 @@ class Composer:
         if not run or run[1] != len(self.readings):
             return []
         a, b = run
-        # (個人詞庫's words come whole before this: _custom_completion)
+        # (個人詞庫's words come whole before this: _custom_completion; the user's own Chinese before the dictionary, #80)
+        remembered = self._remembered_next(a, b)
+        if remembered:
+            return remembered
         for k in range(min(4, b - a), 0, -1):
             s = b - k
             typed = "".join(self._plain_chars.get(i, "") for i in range(s, b))  # (as chosen: Traditional, #32)
@@ -3491,6 +4155,121 @@ class Composer:
         self.caret = None
         self._refresh()
 
+    def _learn_fragments(self, upto):
+        """#80 (the user 2026-11-29: 「兩種都記」): the Chinese sent before raw offset upto, 2-4 characters at a time - each
+        run of syllables shown as characters, no English, mark or 注音文 between - one more send of each (once a send; in
+        effect already: renewed, #78), for Tab once sent ZhFragmentMemory.MIN_USES times. Returns what changed, for
+        undo_commit."""
+        runs, run = [], []
+        for u in self._sent_units(upto) + [None]:
+            if u is None or u[0].startswith(ZHUYIN_TEXT) or len(u[1]) != 1:
+                if len(run) >= 2:
+                    runs.append(run)
+                run = []
+            else:
+                run.append(u)
+        memory, seen, changes = self.user.zh_fragments, set(), []
+        for run in runs:
+            for i in range(len(run) - 1):
+                for n in range(2, min(4, len(run) - i) + 1):
+                    key = "-".join(r for r, _ in run[i:i + n])
+                    text = "".join(ch for _, ch in run[i:i + n])
+                    if (key, text) not in seen:
+                        seen.add((key, text))
+                        changes += memory.learn(key, text)
+        if changes:
+            memory.save_later()  # (written after the reply: after_reply)
+        return changes
+
+    def after_reply(self):
+        """What the engine does once it replied to a key (cpp/server/engine_main.cpp; tools/trace.py after each key):
+        the fragments a send learned written (#80, findings #385: the memory list sees them at once, the key waits for
+        no file)."""
+        self.user.zh_fragments.flush()
+
+    def _fragments_before(self):
+        """#80 改了就忘: what is shown before a pick, by syllable as numbered then - (each syllable's raw offset, the
+        characters shown, the readings, the runs) - for _forget_fragments: a pick turning English or a number into a
+        syllable numbers the syllables after it otherwise (findings #378)."""
+        starts = [t.start for t in self.tokens if t.kind == "zh"]
+        chars = {a + k: q[k] for a, b, q in self.segments if len(q) == b for k in range(b)}
+        return starts, chars, list(self.readings), list(self.runs)
+
+    def _forget_fragments(self, picked, before):
+        """#80 改了就忘 (the user 2026-11-29): a character the user picked away - 照建意, 議 picked for 意 - takes the
+        fragments sent with it there: every window of 2-4 syllables over it, as shown before the pick (建意, 照建意),
+        inside its run of syllables. Before and after are matched by raw offset: a syllable that was none before (gj
+        picked as 輸) took nothing away (findings #378)."""
+        starts, chars, readings, runs = before
+        s, l = picked
+        zh = [t.start for t in self.tokens if t.kind == "zh"]
+        now = {zh[a + k]: q[k] for a, b, q in self.segments if len(q) == b for k in range(b) if a + k < len(zh)}
+        then = {x: n for n, x in enumerate(starts)}
+        changed = []
+        for k in range(s, min(s + l, len(zh))):
+            o = then.get(zh[k])
+            if o is not None and o in chars and now.get(zh[k]) != chars[o]:
+                changed.append(o)
+        memory, gone = self.user.zh_fragments, False
+        for k in changed:
+            run = next(((a, b) for a, b in runs if a <= k < b), None)
+            if run is None:
+                continue
+            a, b = run
+            for n in range(2, 5):
+                for i in range(max(a, k - n + 1), min(k, b - n) + 1):
+                    if all(j in chars for j in range(i, i + n)):
+                        gone |= memory.forget_choice("-".join(readings[i:i + n]),
+                                                     "".join(chars[j] for j in range(i, i + n)))
+        if gone:
+            memory.save()
+
+    def _remembered_next(self, a, b):
+        """#80 (the user 2026-11-29): Tab's next character from the user's own Chinese, ahead of the dictionary's - a word
+        picked from the list (the pick memory, once is enough) or a fragment sent twice (zh_fragments) - whose readings
+        and characters start with the last ones typed: the longest typed first, at the same length a word picked first
+        (the user 2026-11-30, findings #379: 今天晚上 sent twice hints 晚 after 今天, over a 天契 picked once); one Tab
+        cannot write left out (findings #380): [("next", s, ...)] or []."""
+        for k in range(min(4, b - a), 0, -1):
+            s = b - k
+            typed = "".join(self._plain_chars.get(i, "") for i in range(s, b))
+            if len(typed) != k:
+                continue
+            readings = list(self.readings[s:b])
+            for picks in (True, False):
+                if not picks and k > 3:  # (a fragment is 2-4 characters: one more than typed)
+                    continue
+                found = []  # (count, day, word, its readings)
+                if picks:
+                    head = "-".join(readings) + "-"
+                    for key, bucket in self.user.phrases.items():
+                        if not key.startswith(head):
+                            continue
+                        syls = key.split("-")
+                        for p in bucket:
+                            n = self.user.phrase_count(key, p)
+                            if n >= 1 and len(p) == len(syls) and p.startswith(typed):
+                                found.append((n, self.user.phrase_used.get(key, {}).get(p) or 0, p, syls))
+                else:
+                    memory = self.user.zh_fragments
+                    for text, syls, n in memory.starting(readings, typed):
+                        found.append((n, memory.used.get("-".join(syls), {}).get(text) or 0, text, syls))
+                usable = [(x, act) for x in found for act in [self._writable_next(s, readings, typed, x[2], x[3])] if act]
+                if usable:
+                    return [max(usable, key=lambda xa: xa[0])[1]]  # (by count, day, word, readings: the same in C++)
+        return []
+
+    def _writable_next(self, s, readings, typed, word, syls):
+        """The "next" action of a remembered word or fragment after typed: its next character (a character of the
+        dictionary there), else the rest of it (Tab writes it whole: a word of the dictionary or of 個人詞庫 with what
+        is typed) - or None when Tab could write neither (彎 + 抹角 of 拐彎抹角 came out 彎莫角, findings #380)."""
+        k = len(typed)
+        if self._pin_way(readings + [syls[k]], list(typed) + [word[k]]) is not None:
+            return ("next", s, word[k], (syls[k],))
+        if self._pin_way(readings + list(syls[k:]), list(typed) + list(word[k:])) is not None:
+            return ("next", s, word[k:], tuple(syls[k:]))
+        return None
+
     def _ja_learn(self, upto):
         """中日混打 (plan 6): the phrases of the romaji tokens before raw offset upto being sent into the user's phrases
         (as 純日文's flush learns them), and (plan 7) their picks into 選字學習. Returns what changed in each, for
@@ -3521,8 +4300,162 @@ class Composer:
             self.user.ja_phrases.save()
         return changes, picked
 
+    def _type_over(self, ch, ctrl=False):
+        """#97 findings #255 (the user 2026-11-28): a closing key typed right before a closing bracket joined there (Tab's,
+        Ctrl + a mark's) that is just what the key would type now (its width, 標點記憶 - findings #258: a ] typed in
+        English inside 「…」 is a ], an inner 』 is not the outer 」): the caret moves past it, no second one. ctrl: Ctrl
+        + the key. True when it did."""
+        if self.caret is None or self.candidates or self.fill is not None or self.symbol_page is not None or \
+                self.repl_index >= 0:
+            return False
+        nxt = next((t for t in self.tokens if t.start == self.caret), None)
+        if nxt is None or nxt.kind != "fix":
+            return False
+        if self._shown_mark(nxt) not in CLOSERS and self._shown_mark(nxt) not in HALF_PAIRS.values():
+            return False  # (only a closing bracket: " types ； in full width, and a ； joined there is no pair - findings #337)
+        base = (PUNCT_KEYS.get(ch) or PUNCT.get(ch)) if ctrl else self._lit_base(PUNCT.get(ch, ch), ch, at=self.caret)
+        if not ctrl and self._romaji_before_caret():
+            return False  # (what the key types there is the tokenizer's: seen after it went in, _drop_doubled_closer)
+        # (on the side the key types on - 中日混打: after Japanese 標點記憶 does not hold, findings #338 #339)
+        if self._shown_mark(nxt) != (base if self._japanese_at_caret() else self._remembered(base)):
+            return False
+        self._caret_past(nxt.start + len(nxt.raw))
+        return True
+
+    def _romaji_before_caret(self):
+        """#97 findings #261-#265: the caret right after a romaji token and right before a closing bracket joined there
+        (Tab's): a closing key typed here may join the romaji (kore] is これ」, korez] これ』) or not (kore3] is これ3]) -
+        the tokenizer's whole-text choice, which no rule here can foresee: the key goes in as ever and
+        _drop_doubled_closer looks at what it typed."""
+        if self.caret is None or self.candidates or self.fill is not None or self.symbol_page is not None or \
+                self.repl_index >= 0:
+            return False
+        nxt = next((t for t in self.tokens if t.start == self.caret), None)
+        prev = next((t for t in self.tokens if t.start + len(t.raw) == self.caret), None)
+        return nxt is not None and nxt.kind == "fix" and prev is not None and self._is_romaji(prev)
+
+    def _picks_state(self):
+        """The picks as _keep_picks_around keeps them (by their keys), 詞's picks and what Tab replaced: put back by
+        _drop_doubled_closer once the raw is as it was (findings #268: the key typed in the middle dropped those after it)."""
+        starts, overrides = self._picks_by_key()
+        return starts, overrides, dict(self.term_picks), dict(self.replaced)
+
+    def _drop_doubled_closer(self, at, saved):
+        """After a closing key went in at `at`, right after romaji (_romaji_before_caret): the text before the caret now
+        ends with the very closing bracket joined after it - the key is taken back and the caret moves past that bracket
+        (type-over, findings #261). The bracket stays: it is a cut the keys after it are read from (findings #266:
+        taking it instead read 私「これ」你你 + ] as 私「これ」s以你); the picks after it come back with the raw as it was
+        (saved: _picks_state before the key, findings #268)."""
+        if self.caret != at + 1:
+            return
+        nxt = next((t for t in self.tokens if t.start == self.caret), None)
+        mark = self._shown_mark(nxt) if nxt is not None and nxt.kind == "fix" else None
+        if not mark or self.composition[max(0, self.cursor - len(mark)):self.cursor] != mark:
+            return
+        end = nxt.start - 1 + len(nxt.raw)
+        starts, overrides, terms, replaced = saved
+        self._splice(at, at + 1)
+        self.caret = at
+        self._refresh()
+        self.term_picks = terms  # (the raw as before the key: the same syllables, the same numbers)
+        self._picks_back((starts, overrides))
+        if starts == [t.start for t in self.tokens if t.kind == "zh"]:
+            self.replaced = replaced
+        self._caret_past(end)
+
+    def _closing_bracket(self):
+        """#97 (the user 2026-11-27): the token before the caret an opening bracket of the table (half-width ( [ { too),
+        the caret at the end or only closing brackets after it (findings #254: a pair inside a pair Tab closed): its
+        closing one; else None. A half-width " (the same mark both ways, the user 2026-11-29): when there is an odd number
+        of them, the last one opens."""
+        marks = [self._shown_mark(t) for t in self.tokens]
+        if self.caret is None:
+            last = self.tokens[-1] if self.tokens else None
+        else:
+            after = [t for t in self.tokens if t.start >= self.caret]
+            if not after or any(t.kind != "fix" or self._shown_mark(t) not in CLOSERS and
+                                self._shown_mark(t) not in HALF_PAIRS.values() for t in after):
+                return None
+            before = [t for t in self.tokens if t.start < self.caret]
+            last = before[-1] if before else None
+            shown = self._shown_mark(last)
+            close = (BRACKETS.get(shown) or HALF_PAIRS.get(shown)) if shown else None
+            if close is None or close != shown and marks.count(shown) <= marks.count(close):
+                return None  # (as many of its closing brackets as of it: paired already, 「|」 - not 「「|」, findings #259)
+        if self.ja is not None and last is not None and last.kind == "lit" and last.raw == "[":
+            # (中日混打: a [ typed alone is not settled - romaji typed after it joins it as 「 - so no hint until it is;
+            # a fixed closing bracket would not follow it, findings #248-#250)
+            return None
+        shown = self._shown_mark(last)
+        if shown == '"' and marks.count('"') % 2 == 0:
+            return None  # (an even number: each one paired, "|" or "" - the last one closes)
+        return (BRACKETS.get(shown) or HALF_PAIRS.get(shown)) if shown else None
+
+    def _pair_close(self, ch):
+        """#97 (the user 2026-11-29: 「連續出現就自動把輸入符移動到這種成對的括號中間」): a closing key typed right after its
+        opening bracket (「 then 」, ( then ), " then ") joins the closing one as Tab does: the caret between the two,
+        Backspace next takes it back, the closing key again moves past it (_type_over). True when it did."""
+        if self.candidates or self.fill is not None or self.symbol_page is not None or self.repl_index >= 0 or \
+                not self.raw or self._romaji_before_caret():
+            return False
+        close = self._closing_bracket()
+        base = self._lit_base(PUNCT.get(ch, ch), ch)
+        # (the key's mark as typed or as 標點記憶 has it: the opening bracket's pair either way - 中日混打 shows it as
+        # typed after Japanese, findings #338)
+        if close is None or close not in (base, self._remembered(base)):
+            return False
+        self._close_between(close)
+        return True
+
+    def _close_between(self, close):
+        """The closing bracket close joined at the caret, the caret left before it (Tab's, a closing key or mark right
+        after its opening bracket: #97); it remembers the opening bracket it was joined for (findings #341)."""
+        at = len(self.raw) if self.caret is None else self.caret
+        opener = self._opener_before(at)
+        self._join_symbol(close)
+        if at < len(self.raw):
+            self.caret = at
+            if opener is not None:
+                self.pair_from[at] = opener
+        self._render()
+
+    def _empty_pair(self):
+        """(where the opening bracket starts, the closing token) around the caret when the closing one was joined for that
+        very opening one and nothing is between them (#97 findings #341), else None."""
+        if self.caret is None:
+            return None
+        nxt = next((t for t in self.tokens if t.start == self.caret), None)
+        opener = self._opener_before(self.caret)
+        if nxt is None or opener is None or nxt.kind != "fix" or self.pair_from.get(nxt.start) != opener:
+            return None
+        return opener, nxt
+
+    def _opener_before(self, at):
+        """Where the opening bracket ending at at starts (#97 findings #346): its own token's start, or in 中日混打 its key
+        itself - the bracket is one of the romaji's keys there (watasi[), and what is typed after it joins them too."""
+        prev = next((t for t in self.tokens if t.start + len(t.raw) == at), None)
+        if prev is None:
+            return None
+        if self._is_romaji(prev):
+            return at - 1 if at > 0 and self.raw[at - 1] in OPEN_PAIR_KEYS else None
+        return prev.start
+
+    def _japanese_at_caret(self):
+        """中日混打: the text right before the caret, past marks, is Japanese - the side a key typed there is on (findings
+        #339: not a closing bracket's own mark)."""
+        if self.ja is None:
+            return False
+        for t in reversed([t for t in self.tokens if self.caret is None or t.start < self.caret]):
+            if t.kind == "lit" or (t.kind == "fix" and t.raw == NAME_MARK_KEY):
+                continue
+            return self._is_romaji(t)
+        return self._ja_sent
+
     def _take_suggestion(self):
         action = self._sugg_actions[self.sugg_index]
+        if action[0] == "close":  # (#97: the closing bracket after it, the caret between the two)
+            self._close_between(action[1])
+            return
         if action[0] == "ja":
             self._take_ja(action)
         elif action[0] == "custom":
@@ -3604,6 +4537,20 @@ class Composer:
             return "phrase"
         return None
 
+    def _pin_kept(self, start, readings, chars):
+        """#104 (findings #332): the characters of 個人詞庫's Chinese + 注音文 word read at once (醬ㄗ: 醬, not 將) kept as
+        written - not a pick (nothing learned), kept (CUSTOM) while the word is read there (findings #336); a pick or a
+        kept character there stays."""
+        end = start + len(readings)
+        if any(a < end and start < a + l for a, l in self.overrides):
+            return
+        way = self._pin_way(readings, chars)
+        if way == "chars":
+            for k, (rd, ch) in enumerate(zip(readings, chars)):
+                self.overrides[(start + k, 1)] = ((rd,), ch, KEPT, CUSTOM)
+        elif way == "phrase":
+            self.overrides[(start, len(readings))] = (tuple(readings), "".join(chars), KEPT, CUSTOM)
+
     def _pin(self, start, readings, chars):
         """Fix chars[i] for syllable start+i: one character at a time where the
         dictionary has it alone, else the whole run as one phrase."""
@@ -3641,8 +4588,8 @@ class Composer:
                         self.overrides[(k, 1)] = ((rds[k - a],), p[k - a], KEPT, (start, len(readings)))
 
     # ---- candidates --------------------------------------------------------
-    def _open_candidates(self):
-        if not self._open_list():
+    def _open_candidates(self, end_mark=True):
+        if not self._open_list(end_mark):
             return False
         if self.user.simplified and not (self._cand_actions and self._cand_actions[0][0] == "ja"):
             self._simplified_list()  # (not a Japanese 文節's list: its words are Japanese - findings #166)
@@ -3698,11 +4645,19 @@ class Composer:
                 depth -= 1
         return None
 
+    def _trailing_mark(self):
+        """The caret at the end (#96): the last token, spaces after it looked past (the user 2026-11-27 「跳過空白換標點」);
+        None when there is none."""
+        for t in reversed(self.tokens):
+            shown = self._shown_mark(t)
+            if not (shown and not shown.strip(" " + FULL_SPACE)):
+                return t
+        return None
+
     def _punct_list(self):
-        """The caret before a mark that is in the table (#53): its row as the candidates."""
-        if self.caret is None:
-            return False  # (at the end: the last character's, as before - the user's 移到想改的字前方再按下)
-        tok = self._caret_token()
+        """The caret before a mark that is in the table (#53), or at the end right after one, spaces looked past (#96,
+        the user 2026-11-27 「A 照你建議」): its row as the candidates."""
+        tok = self._caret_token() if self.caret is not None else self._trailing_mark()
         shown = self._shown_mark(tok)
         row = punct_choices(shown) if shown else []
         if not row:
@@ -3720,6 +4675,7 @@ class Composer:
         """A mark picked from its row (#53): shown so from now on (fixed, as the replacement bar keeps what it puts),
         the bracket it pairs with too; the caret past it; nothing learned."""
         _, start, end, text, partner = action
+        at_end = self.caret is None  # (#96: picked at the end, the caret stays there, after any spaces)
         for (a, b, _), how in zip([(start, end, text)] + ([partner] if partner else []), ("swap", "partner")):
             self._note_swap(a, b, how)  # (標點記憶, #83: before the swap shows)
         for a, b, t in [(start, end, text)] + ([partner] if partner else []):
@@ -3727,7 +4683,11 @@ class Composer:
             self.fixed[a] = (b, t)
         self.candidates, self._cand_actions = [], []
         self._refresh()
-        self._caret_past(end)
+        if at_end:
+            self.caret = None
+            self._render()
+        else:
+            self._caret_past(end)
 
     def _mark_entry(self, tok):
         """標點記憶 (#83): mark_from's entry for the mark token tok, while it still holds its keys; else None."""
@@ -3745,7 +4705,7 @@ class Composer:
         if v is not None and v[3] != "mem":
             self.mark_from[start] = (end, v[1], v[2], how)
             return
-        default = v[1] if v is not None else self._lit_base(tok.value, tok.raw) if tok.kind == "lit" else tok.value
+        default = v[1] if v is not None else self._lit_base(tok.value, tok.raw, tok=tok) if tok.kind == "lit" else tok.value
         self.mark_from[start] = (end, default, self._shown_mark(tok), how)
 
     def _japanese_side(self):
@@ -3790,7 +4750,7 @@ class Composer:
 
     def _lit_shown(self, tok):
         """A typed punctuation key as shown: in the width chosen, as 標點記憶 has it unless on the Japanese side."""
-        base = self._lit_base(tok.value, tok.raw)
+        base = self._lit_base(tok.value, tok.raw, tok=tok)
         return base if self._japanese_mark(tok) else self._remembered(base)
 
     def _touch_mark(self, default, shown):
@@ -3816,7 +4776,7 @@ class Composer:
             if v is not None:
                 default, first, how = v[1], v[2], v[3]
             elif tok.kind == "lit" and not self._japanese_mark(tok):
-                default, first, how = self._lit_base(tok.value, tok.raw), shown, "mem"
+                default, first, how = self._lit_base(tok.value, tok.raw, tok=tok), shown, "mem"
             else:
                 continue
             if how == "swap" and shown != first and (shown == default or shown in punct_choices(default)):
@@ -3842,6 +4802,8 @@ class Composer:
                 ch = chars.get(idx)
                 units.append((self.readings[idx], ch) if ch else None)
                 idx += 1
+            elif t.start in self._auto_zhuyin:  # (#104: 好ㄉ as sent, ㄏㄠˇ-~ㄉ)
+                units.append((ZHUYIN_TEXT + t.value, t.value))
             elif units and units[-1] is not None:
                 units.append(None)
         return units
@@ -3892,7 +4854,8 @@ class Composer:
             memory.save()
         return changes
 
-    def _open_list(self):
+    def _open_list(self, end_mark=True):
+        """end_mark: at the end, a mark there lists its row (#96); undo_commit opens the last word's list instead."""
         self.cand_expanded, self.cand_first = False, 0
         if self._ja_token() is not None:  # 中日混打 (#36): a Japanese 文節's candidates
             labels, actions = self._ja_candidates()
@@ -3900,9 +4863,15 @@ class Composer:
                 self.candidates, self._cand_actions, self.cand_index = labels, actions, 0
                 return True
             return False
-        if self._punct_list():
+        back = self._zhuyin_word_back()
+        if back:  # (#104: a learned 注音文 read at the end, 好ㄉ: the number back)
+            self.candidates, self._cand_actions, self.cand_index = [back[0]], [back[1]], 0
             return True
+        # (映射詞彙 first: only at the end, where a code ending in a mark - tw. - comes before the mark's row, findings
+        # #236; in the middle it offers nothing and the mark's row comes first as ever)
         labels, actions = self._shortcut_candidates()
+        if not labels and (end_mark or self.caret is not None) and self._punct_list():
+            return True
         if not labels:  # (a code 代碼記憶 reads as English: back as before first, mp3 允)
             at = self._caret_token() if self.caret is not None else (self.tokens[-1] if self.tokens else None)
             if self._learned_code(at):
@@ -3920,6 +4889,10 @@ class Composer:
             return True
         if at is not None and at.kind != "zh":
             return False  # a word or number after the caret that reads no other way
+        alone = self._digit_zhuyin_alone()
+        if alone:  # (#104: 2 + space, or 2 picked as ㄉ before: ㄉ with the first ↓)
+            self.candidates, self._cand_actions, self.cand_index = [alone[2]], [alone], 0
+            return True
         n = len(self.readings)
         if n == 0 and not self.digits_as_zhuyin and \
                 any(t.kind == "en" and t.raw.rstrip(" ").isdigit() for t in self.tokens):
@@ -3935,19 +4908,28 @@ class Composer:
             # the word or number just typed reads no other way (not the Chinese before it), unless
             # it is 注音文 picked before or in 個人詞庫 (1j8: ㄅㄨㄚ)
             sym = self.table.bare(last.raw.rstrip(" "))
-            if not sym or not self._known_zhuyin_text(sym):
+            # (#104: one letter with a space after it right after Chinese, 好x + space: its 注音文 too, as 好2 + space)
+            keys = last.raw.rstrip(" ")
+            letter = last.raw == keys + " " and self._key_sym(keys) and len(self.tokens) > 1 and \
+                self.tokens[-2].kind == "zh" and last.start not in self.caps  # (not a capital: findings #333)
+            if not sym or not (self._known_zhuyin_text(sym) or letter):
                 return False
             bare = ("bare", last.start, sym)
             self.candidates, self._cand_actions, self.cand_index = [sym], [bare], 0
             return True
-        bare = None
+        bare, bare_first = None, False
         if self.caret is None and last and last.kind == "partial" and \
                 not (last.raw in zhuyin_punct(self.table) and self._chinese_before(last)):
             # 注音文: an unfinished syllable can go out as the bare symbols (1 -> ㄅ)
             bare = ("bare", last.start, last.value)
+        elif self.caret is None and self._space_after_digit():
+            # (#104: 好2 + space - the digit's 注音文 with the space its first tone, as for 好2; first in the list: with
+            # the space typed it is most likely what is meant - the user 2026-11-29)
+            bare = ("bare", self.tokens[-2].start, self._space_after_digit())
+            bare_first = True
         # shown as zhuyin (preview "zhuyin": su is ㄋㄧ): the keys as typed too, or there is no way back to them
         typed = None
-        if bare and self.config.preview == "zhuyin":
+        if bare and last.kind == "partial" and self.config.preview == "zhuyin":
             typed = ("typed", last.raw, last.start)
         if n == 0:
             if bare:
@@ -4019,7 +5001,10 @@ class Composer:
                 seen.add(text)
                 labels.append(text)
                 actions.append(("raw", keys, tok.start))
-        if bare:
+        if bare and bare_first:
+            labels.insert(0, bare[2])
+            actions.insert(0, bare)
+        elif bare:
             labels.append(bare[2])
             actions.append(bare)
         if typed and self._as_typed(last.start, last.raw) not in labels:
@@ -4095,7 +5080,12 @@ class Composer:
                 parsed = self.table.parse_partial(keys)
                 sym = parsed[0] if parsed else self.table.bare(keys) if self._may_be_zhuyin_text(tok.start, keys) else None
                 if sym:
-                    add(sym, ("fix", tok.start, stop, sym))
+                    # (one key with a space typed after it, 2 + space, x + space: the space its first tone, gone with it
+                    # as from ↓ - the user 2026-11-29: 好2 + space, ㄉ from the bar left 好ㄉ and the space)
+                    nxt = next((t for t in self.tokens if t.start == stop), None)
+                    spaced = self._key_sym(keys) is not None and (tok.raw == keys + " " or (
+                        nxt is not None and nxt.kind == "lit" and nxt.raw == " "))
+                    add(sym, ("fix", tok.start, stop + 1 if spaced else stop, sym))
                 if tok.kind == "partial" and self.config.preview == "zhuyin" and                         not (keys in zhuyin_punct(self.table) and self._chinese_before(tok)):
                     # shown as zhuyin (su: ㄋㄧ): the keys as typed, or there is no way back to them
                     # (not a punctuation key after Chinese, as in ↓: sent, it is the punctuation)
@@ -4140,6 +5130,7 @@ class Composer:
         sim.fixed, sim.overrides = dict(self.fixed), dict(self.overrides)
         sim.replaced = dict(self.replaced)  # (_put_back takes records out of it)
         sim.taken, sim.pending = dict(self.taken), dict(self.pending)
+        sim.pair_from = dict(self.pair_from)
         sim._simulating = True
         if action[0] == "syllable":
             sim._pick_syllable(action)
@@ -4148,6 +5139,8 @@ class Composer:
             sim._refresh()
         else:  # unfix
             sim.fixed.pop(action[1], None)
+            if action[1] in self._auto_zhuyin:  # (#104: as the pick marks it - findings #328)
+                (sim.forced if action[2] else sim.chinese).add(action[1])
             sim._refresh()
         return sim.composition[sim._tok_offset(start):sim._tok_offset(end)]
 
@@ -4178,9 +5171,14 @@ class Composer:
         if action[0] == "unfix":
             _, start, as_typed = action
             self._keep_before_bar(start)
-            end = self.fixed.pop(start, (start, None))[0]
+            auto = next((t for t in self.tokens if t.start == start), None) if start in self._auto_zhuyin else None
+            # (#104: a learned 注音文 back to the keys as typed, or to the character they read as (之): marked so, forgotten
+            # when sent - _forget_sent_zhuyin_words; the caret after them, findings #322)
+            end = self.fixed.pop(start, (start + len(auto.raw) if auto is not None else start, None))[0]
             if as_typed:
                 self.forced.add(start)
+            elif auto is not None:
+                self.chinese.add(start)
             self._refresh()
             self._caret_past(end)
             return
@@ -4483,7 +5481,8 @@ class Composer:
                          self.digits_as_zhuyin, self.literal - set(unlit), (self.chinese - set(unchinese)) | {s},
                          {a: v for a, v in self.fixed.items() if a != unfix}, self.lexicon, self.breaks,
                          self.exact, self.taken, self.bigram, self._lm(), self._sent_context(), self._context_len(),
-                         _knows_english(self._lm()), self._lit_keys(), self.config.completion, ja=self.ja)
+                         _knows_english(self._lm()), self._lit_keys(), self.config.completion, ja=self.ja,
+                         bound=self._check_bound())
         inside = [t for t in trial if s <= t.start < end]
         if not inside or inside[0].start != s or any(t.kind != "zh" for t in inside) or \
                 inside[-1].start + len(inside[-1].raw) != end:
@@ -4537,6 +5536,284 @@ class Composer:
         word = low in self.english or keys in self.user.english or low in self.user.sure_english()
         return (len(keys) <= self.BAR_ZHUYIN_KEYS and (not word or len(set(low)) == 1)
                 and not any(start <= i < start + len(keys) for i in self.caps))
+
+    _auto_zhuyin = {}  # (#104) start -> (reading before, 注音文, what ↓ picks back, None or, for a mark, (its default,
+    # "mem" or "ja") as mark_from has them) of what _zhuyin_words read so
+    _custom_pins = []  # (#104 findings #332) (syllable, readings, characters) of 個人詞庫's words _zhuyin_words read
+
+    @staticmethod
+    def _zhuyin_word_key(reading, sym):
+        """#104: where 注音文 picked right after a syllable is learned with its character: 好ㄉ under ㄏㄠˇ-~ㄉ (no key
+        a syllable makes, so an older version never reads it as one; the memory list shows ㄏㄠˇ ~ㄉ 好ㄉ)."""
+        return reading + "-" + ZHUYIN_TEXT + sym
+
+    def _one_digit_sym(self, t):
+        """The 注音文 of a token that is one digit key, a space after it or not (2: ㄉ), else None."""
+        keys = t.raw.rstrip(" ")
+        if t.kind not in ("en", "partial") or len(keys) != 1 or not keys.isdigit():
+            return None
+        return self._key_sym(keys)
+
+    def _key_sym(self, keys):
+        """The 注音文 of one key - a digit, a letter or a punctuation key (2: ㄉ, x: ㄌ, ,: ㄝ) - else None."""
+        if len(keys) != 1:
+            return None
+        sym = self.table.bare(keys)
+        return sym if sym and len(sym) == 1 and is_zhuyin_text(sym) else None
+
+    # (#104, the user 2026-11-29) 注音文 common in chat - learned with one pick; any other takes RARE_ZHUYIN_PICKS. PTT's
+    # post bodies (items/104/zhuyin_text_freq.py): ㄚ 984, ㄉ 700, ㄅ 243 against ㄓ 9 times; the letters ㄟ 1494, ㄇ 374,
+    # ㄌ 337, ㄝ 262, ㄋ 157, ㄍ 148, ㄛ 116, ㄏ 82, ㄎ 44 - the user's list (ㄞ ㄢ too: 「我其實也看過有人打」); not ㄧ
+    # (5430, mostly 一 typed without its tone: ㄧ條, ㄧ樣)
+    COMMON_ZHUYIN_TEXT = "ㄚㄉㄅㄞㄢㄟㄇㄌㄋㄍㄛㄏㄎㄝ"
+    RARE_ZHUYIN_PICKS = 3
+
+    def _zhuyin_word_learned(self, reading, sym):
+        key = self._zhuyin_word_key(reading, sym)
+        need = 1 if sym in self.COMMON_ZHUYIN_TEXT else self.RARE_ZHUYIN_PICKS
+        return any(self.user.phrase_count(key, p) >= need for p in self.user.phrases.get(key, ()))
+
+    def _zhuyin_words(self, tokens):
+        """#104 (GitHub Issue #16; the user 2026-11-28: 「好ㄉ 應該算一種詞」): one key with a space typed after it, right
+        after a syllable it was picked as 注音文 after (好ㄉ), reads as that 注音文 again - 好2 + space is 好ㄉ, the space
+        its first tone, gone with it; a letter (好x + space: 好ㄌ) and a punctuation key (好, + space: 好ㄝ, not 好，) the
+        same (the user 2026-11-29). Without the space it stays as ever (好2 + Enter, 好2個人, 好2,: 「要打注音一定要有
+        空白」). Keys that with their space are a syllable of their own (5 + space: 之) the same once learned (好ㄓ -
+        findings #320). Common 注音文 is learned with one pick, the rest with RARE_ZHUYIN_PICKS (_zhuyin_word_learned);
+        the 選字模型 checks a digit or a letter (_zhuyin_word_model_ok). Not keys forced as typed (picked back from the
+        bar) nor numpad ones (findings #318)."""
+        self._auto_zhuyin = {}
+        self._custom_pins = []
+        if not self.user.phrases and not self.user.custom_zhuyin_words:
+            return tokens
+        out, k = [], 0
+        while k < len(tokens):
+            t = tokens[k]
+            nxt = tokens[k + 1] if k + 1 < len(tokens) else None
+            read = None
+            if t.start not in self.forced and t.start not in self.literal and t.start not in self.chinese:
+                read = self._zhuyin_word_read(out, t, nxt)
+            if read:
+                sym, raw, kind, han = read
+                if han:  # (#104 findings #332: 個人詞庫's characters as written - _pin_kept, once the readings are known)
+                    zh = [x for x in out if x.kind == "zh"]
+                    self._custom_pins.append((len(zh) - len(han), tuple(x.value for x in zh[len(zh) - len(han):]), han))
+                mark = None
+                if kind == "syllable":
+                    back = ""  # (what its keys read as: _zhuyin_word_back tries it out)
+                elif t.kind == "lit":
+                    back = self._lit_shown(t)  # (the mark as it was shown)
+                    mark = (self._lit_base(t.value, t.raw, tok=t), "ja" if self._japanese_mark(t) else "mem")
+                else:
+                    back = self._as_typed(t.start, t.raw.rstrip(" "))
+                self._auto_zhuyin[t.start] = (out[-1].value, sym, back, mark)
+                out.append(Token("fix", raw, sym, t.start))
+                if raw != t.raw:
+                    k += 1  # (the space after it, gone with it)
+            else:
+                out.append(t)
+            k += 1
+        return out
+
+    def _zhuyin_word_read(self, before, t, nxt):
+        """(注音文, the keys it takes, kind, 個人詞庫's characters or None) token t, right after the tokens before, reads as
+        from memory or 個人詞庫
+        (_zhuyin_words), else None - the keys' marks (forced, Chinese, literal) not looked at. Kinds: digit, letter, punct (a
+        key that is neither, as typed or forced: , + space), syllable (keys that with their space are a syllable: 5 + space)
+        and keys (more than one key, 1j8 + space: 個人詞庫's 好ㄅㄨㄚ only)."""
+        prev = before[-1] if before else None
+        keys = t.raw.rstrip(" ")
+        if prev is None or prev.kind != "zh" or not keys:
+            return None
+        if any(t.start + k in self.caps for k in range(len(keys))):
+            return None  # (letters typed with Caps Lock on: capitals, English - findings #333)
+        sym = self._key_sym(keys) if len(keys) == 1 else self._keys_zhuyin_text(keys)
+        if not sym:
+            return None
+        spaced = nxt is not None and nxt.kind == "lit" and nxt.raw == " "
+        typed = "keys" if len(keys) > 1 else "digit" if keys.isdigit() else "letter" if keys.isalpha() else "punct"
+        kind, raw = None, t.raw
+        if t.kind == "en" and t.raw == keys + " ":
+            kind = typed
+        elif t.kind == "en" and t.raw == keys and spaced:
+            kind, raw = typed, keys + " "
+        elif t.kind == "zh" and t.raw == keys + " " and t.value == sym:
+            kind = "syllable"
+        elif t.kind == "lit" and t.raw == keys and spaced:
+            kind, raw = "punct", keys + " "
+        if kind is None:
+            return None
+        han = self._custom_zhuyin_word(before, sym)
+        if han is None and not (len(keys) == 1 and self._zhuyin_word_learned(prev.value, sym)):
+            return None
+        if not self._zhuyin_word_model_ok(before, prev.value, sym, keys, kind):
+            return None
+        return sym, raw, kind, han
+
+    def _keys_zhuyin_text(self, keys):
+        """The 注音文 of 2 to 4 keys, one symbol each (1j8: ㄅㄨㄚ, cc: ㄏㄏ), else None."""
+        sym = self.table.bare(keys) if 1 < len(keys) <= 4 else None
+        return sym if sym and len(sym) == len(keys) and all("ㄅ" <= ch <= "ㄩ" for ch in sym) else None
+
+    def _custom_zhuyin_word(self, before, sym):
+        """#104: the characters of 個人詞庫's word of 注音文 sym (好ㄉ, 很好ㄉ) whose syllables are those right before, all of
+        them (the user 2026-11-29: 很好ㄉ after 很好, not after 好 alone), else None - read at once, with no pick."""
+        for syllables, han in self.user.custom_zhuyin_words.get(sym, ()):
+            run = before[-len(syllables):]
+            if len(run) == len(syllables) and all(x.kind == "zh" for x in run) and \
+                    tuple(x.value for x in run) == syllables:
+                return han
+        return None
+
+    # (#104 模型把關) the characters a 注音文 stands for, and a digit's numerals (as the measurement,
+    # docs/superpowers/items/104/single_custom_eval.py KEYS; the letters from the user's list 2026-11-29)
+    ZHUYIN_STANDS = {"ㄉ": "的得地", "ㄚ": "啊阿", "ㄅ": "不吧", "ㄞ": "唉愛", "ㄢ": "安", "ㄓ": "之知", "ㄟ": "欸誒",
+                     "ㄇ": "嗎嘛", "ㄌ": "了啦", "ㄋ": "呢你", "ㄍ": "個", "ㄛ": "哦喔", "ㄏ": "呵哈", "ㄎ": "科可", "ㄝ": "也耶"}
+    DIGIT_NUMERALS = {"2": "二兩", "8": "八", "1": "一", "9": "九", "0": "零", "5": "五"}
+    ZHUYIN_GATE_CHARS = 10  # (Chinese characters read before it)
+
+    def _zhuyin_word_model_ok(self, before, reading, sym, keys, kind):
+        """#104 模型把關 (the user 2026-11-29: margin 0, as #98's then - #98 asks no model since 2026-11-30): with 長句選字加強 on, a learned 注音文 on a digit or a
+        letter is read only where the 選字模型 does not find the keys as typed likelier - the run with the symbol as the
+        character it most likely stands for (ㄉ: 的 得 地) against it with the digit (EN_MARK for a model that knows English,
+        else the likelier numeral: 二 兩) or the letter (EN_MARK; a model without it - light - cannot read a letter: the
+        memory alone), the Chinese characters before it (ZHUYIN_GATE_CHARS) as the last refresh showed them (the learned
+        character when none shows yet) - not those after it: typed after the space, and read from the last refresh they
+        would lag a key (the reading flipping as the user types on). Keys that are a syllable (之) or a mark (，) with their
+        space: the memory alone (the model reads no marks). Measured with a single ㄉ (items/104 single_custom_eval.py,
+        margin 0): 注音文 kept 182-183 of 183, 76-85% of numbers held back. Off: the memory alone."""
+        lm = self._lm()
+        stands = self.ZHUYIN_STANDS.get(sym)
+        if lm is None or not stands or kind not in ("digit", "letter"):
+            return True
+        english = _knows_english(lm)
+        if kind == "letter" and not english:
+            return True
+        shown = getattr(self, "_plain_by_start", {})
+
+        def chars(toks):
+            out = ""
+            for t in toks:
+                ch = shown.get(t.start) if t.kind == "zh" else None
+                if not ch or len(ch) != 1 or not is_han(ch) or len(out) >= self.ZHUYIN_GATE_CHARS:
+                    break
+                out += ch
+            return out
+        left = chars(reversed(before))[::-1]
+        if not left:
+            key = self._zhuyin_word_key(reading, sym)
+            left = next((p[:-len(sym)] for p in self.user.phrases.get(key, ()) if self.user.phrase_count(key, p) >= 1), "")
+        if not left:
+            left = self._custom_zhuyin_word(before, sym) or ""
+        as_sym = max(lm.units_logp(left + ch) for ch in stands)
+        if english:
+            as_typed = lm.units_logp(left + language_model.EN_MARK)
+        else:
+            as_typed = max(lm.units_logp(left + ch) for ch in self.DIGIT_NUMERALS.get(keys, ""))
+        return as_sym >= as_typed
+
+    def _learn_zhuyin_word(self, start, sym, save=True):
+        """#104: 注音文 on one key right after a Chinese character (ㄉ after 好, ㄌ, ㄝ), picked from the list or sent, is
+        learned with it - only that kind, the one _zhuyin_words reads (not ㄏㄠˇ from the bar nor ㄅㄨ: findings #319),
+        not a numpad digit (findings #318). Returns whether it was."""
+        word = self._zhuyin_word_to_learn(start, sym)
+        if word is None:
+            return False
+        self.user.learn_phrase(*word)
+        if save:
+            self.user.save()
+        return True
+
+    def _zhuyin_word_to_learn(self, start, sym):
+        """(key, phrase) _learn_zhuyin_word learns for 注音文 sym at raw offset start, else None."""
+        keys = self.raw[start:start + 1]
+        if start in self.literal or self._key_sym(keys) != sym:
+            return None
+        tok = next((t for t in self.tokens if t.start == start), None)
+        prev = next((t for t in self.tokens if t.kind == "zh" and t.start + len(t.raw) == start), None)
+        if tok is None or tok.raw.rstrip(" ") != keys or prev is None:
+            return None
+        ch = getattr(self, "_plain_by_start", {}).get(prev.start)
+        if not ch or not is_han(ch):
+            return None
+        return self._zhuyin_word_key(prev.value, sym), ch + sym
+
+    def _learn_sent_zhuyin_words(self, upto):
+        """#104: 注音文 sent right after a Chinese character before raw offset upto - picked from the replacement bar (and
+        still so when sent: picked back or the bar left with Esc, nothing - findings #317), or a digit shown as its zhuyin
+        (preview zhuyin: Enter sends it so - findings #324; not a punctuation key, which goes out as its mark - findings
+        #326) - learned as a pick from the list is. Not one the memory read (_auto_zhuyin: touch_phrases renews it).
+        Returns whether any was."""
+        learned = False
+        for k in range(1, len(self.tokens)):
+            t, prev = self.tokens[k], self.tokens[k - 1]
+            if t.start >= upto:
+                break
+            if prev.kind != "zh" or t.start in self._auto_zhuyin:
+                continue
+            if (t.kind == "fix" and t.start in self.fixed) or (t.kind == "partial" and self.config.preview == "zhuyin"
+                                                               and t.raw not in zhuyin_punct(self.table)):
+                learned = self._learn_zhuyin_word(t.start, t.value, save=False) or learned
+        return learned
+
+    def _forget_sent_zhuyin_words(self, upto):
+        """#104: a learned 注音文 picked back where the memory read it (↓, or the bar: its keys marked as typed, 好2, or as
+        Chinese, 好之) is forgotten when that is sent, before raw offset upto - not at the pick (findings #327: the rest of
+        the text read again, other 好ㄉ the user saw changed, and picks after a syllable come back lost); deleted before it
+        is sent, or the text left with Esc, nothing (the user 2026-11-29: deleting a pick takes back that pick). Returns
+        whether any was."""
+        forgot = False
+        for k in range(1, len(self.tokens)):
+            t = self.tokens[k]
+            if t.start >= upto:
+                break
+            if t.start in self.literal or (t.start not in self.forced and t.start not in self.chinese):
+                continue
+            if t.kind == "fix" and t.start in self.forced:  # (a mark picked back shows as it was shown: read as that
+                # mark - findings #428; only that one: a mark with a character typed before it is marked Chinese, #430)
+                t = Token("lit", t.raw, t.value, t.start)
+            read = self._zhuyin_word_read(self.tokens[:k], t, self.tokens[k + 1] if k + 1 < len(self.tokens) else None)
+            if read:
+                key = self._zhuyin_word_key(self.tokens[k - 1].value, read[0])
+                for p in list(self.user.phrases.get(key, ())):
+                    self.user.forget_phrase(key, p)
+                    forgot = True
+        return forgot
+
+    def _zhuyin_word_back(self):
+        """(label, action) for ↓ on a learned 注音文 read at the end (好ㄉ): the keys as they read before (2, x, 之, ，),
+        else None."""
+        last = self.tokens[-1] if self.tokens else None
+        if self.caret is not None or last is None or last.start not in self._auto_zhuyin:
+            return None
+        back = self._auto_zhuyin[last.start][2]
+        if not back:  # (5 + space read as 之 before: what its keys read as in the text, tried out - findings #329)
+            back = self._preview(("unfix", last.start, False), last.start, last.start + len(last.raw))
+        return back, ("zhuyin_back", last.start)
+
+    def _space_after_digit(self):
+        """The 注音文 of a digit with a space typed after it at the end (2 + space: ㄉ), else None."""
+        if len(self.tokens) < 2:
+            return None
+        last, prev = self.tokens[-1], self.tokens[-2]
+        if last.kind != "lit" or last.raw != " " or prev.kind != "en":
+            return None
+        return self._one_digit_sym(prev)
+
+    def _digit_zhuyin_alone(self):
+        """The bare action ↓ offers with nothing Chinese typed (#104): a digit with a space after it, its 注音文 (2 +
+        space: ㄉ, the space its first tone); one picked before or in 個人詞庫 without the space too, with the first ↓
+        (not after the ↓ that reads the digit as zhuyin). None otherwise."""
+        if self.caret is not None or not self.tokens or any(t.kind == "zh" for t in self.tokens):
+            return None
+        sym = self._space_after_digit()
+        if sym:
+            return ("bare", self.tokens[-2].start, sym)
+        last = self.tokens[-1]
+        sym = self._one_digit_sym(last)
+        if sym and last.kind == "en" and self._known_zhuyin_text(sym):
+            return ("bare", last.start, sym)
+        return None
 
     def _known_zhuyin_text(self, sym):
         """注音文 picked before, or in 個人詞庫."""
@@ -4594,6 +5871,12 @@ class Composer:
         else:  # (something went out: no longer new, Space is a space - not 快速填入 - code-reviewer)
             self.symbol_fresh = False
         if join and (self.raw or hold):
+            # (#97, the user 2026-11-29: the closing mark right after its opening bracket - from the symbol keyboard or Ctrl
+            # + the key - goes in as Tab's, the caret between the two)
+            close = self._closing_bracket() if self.raw else None
+            if close is not None and close in (sym, default):  # (as remembered or as picked: findings #338)
+                self._close_between(close)
+                return
             self._join_symbol(sym, default, japanese)
             return
         before = ""
@@ -4607,6 +5890,9 @@ class Composer:
         self._ja_context = -1
         self._ja_lm_context = ""
         self._ja_sent = japanese  # (a Japanese-side mark: what follows is still that side, findings #189)
+        self._sent_side = _text_side(sym, japanese) or self._sent_side  # (#112)
+        self._sent_tail = sym[-1] if sym and is_han(sym[-1]) else ""  # (#98)
+        self._sent_open = _still_open(self._sent_open, sym)  # (#112, findings #394)
         self._sent([sym])  # (its Chinese, if any, is what is right before the caret now: #37)
         self.commit = before + sym
         self._touch_mark(default, sym)  # (sent as remembered: used, #78)
@@ -4676,6 +5962,52 @@ class Composer:
             self.caret = at + len(key) if at + len(key) < len(self.raw) else None
         return at
 
+    def paste(self, text):
+        """Ctrl+V while typing (#107, the user 2026-11-29: "游標位置在哪就插在哪"): the clipboard's text at the caret, each
+        character a cell of its own shown as it is - a NAME_MARK_KEY fixed to it, as a symbol of the symbol keyboard
+        (_join_symbol): the picks around stay, Backspace takes one back, the caret moves through them; 簡體輸出 and
+        標點記憶 leave them as they are. One line of up to PASTE_MAX characters stays in the text being typed (past
+        MAX_RAW keys the oldest part goes out, at a token's start, never inside a phrase); several lines or more: what
+        is before the caret goes out with it (all of it, as Enter, when the caret is at the end), what is after stays.
+        False with nothing typed: the app's paste, as before."""
+        if not text or not self.raw:
+            return False
+        # (a line break one character, \n: the clipboard's \r\n went out as two line breaks in a program through the
+        # IMM32 layer, and in a TSF one the text kept one, the caret placed a character off - e2e 2026-12-02, #107)
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.commit = ""
+        self.last_commit = None
+        self._ready_for_key()
+        at = len(self.raw) if self.caret is None else self.caret
+        sent = "\n" in text or len(text) > PASTE_MAX
+        # (sent at once: one cell for it all - a cell a character grew with the square, 50,000 took 13.8 s, findings
+        # #372. Each cell marked "paste": 標點記憶 leaves it, and nothing pasted is learned as English, findings #370)
+        cells = [text] if sent else list(text)
+        n = len(cells)
+
+        def put():
+            self._splice(at, at, NAME_MARK_KEY * n)
+            for i, ch in enumerate(cells):
+                self.fixed[at + i] = (at + i + 1, ch)
+                self.mark_from[at + i] = (at + i + 1, ch, ch, "paste")
+            if self.caret is not None:
+                self.caret = at + n if at + n < len(self.raw) else None
+        self._keep_picks_around(at, put)
+        end = at + n
+        if sent:
+            if end >= len(self.raw):
+                self._do_commit()
+            else:
+                self._commit_until(end)
+        elif len(self.raw) > MAX_RAW:
+            zh = [t for t in self.tokens if t.kind == "zh"]
+            firsts = {zh[s].start for s, _, _ in self.segments}
+            cut = next((t.start for t in self.tokens if t.start > 0 and (t.kind != "zh" or t.start in firsts)
+                        and len(self.raw) - t.start <= MAX_RAW), None)
+            if cut is not None:
+                self._commit_until(cut)
+        return True
+
     def type_full_punct(self, ch):
         """Ctrl + a punctuation key (the setting ctrl_full_punct): its full-width mark, after the
         text typed so far (Ctrl+, -> ，). Only the keys with a Chinese mark (PUNCT_KEYS, PUNCT):
@@ -4683,7 +6015,13 @@ class Composer:
         sym = PUNCT_KEYS.get(ch) or PUNCT.get(ch)
         if not sym:
             return False
-        self._type_symbol(sym, bool(self.config.symbols_stay_open), True)  # (#49: the symbol keyboard stays as it is)
+        # (#97 findings #255; right after its opening bracket the pair first, as for the key alone - findings #335 #341)
+        pair_first = self._empty_pair() is None and self.raw and self._closing_bracket() in (sym, self._remembered(sym))
+        if ch in CLOSE_KEYS and not pair_first and self._type_over(ch, ctrl=True):
+            return True
+        # (#49: the symbol keyboard stays as it is; with nothing typed the mark stays in the text being typed, #97, the
+        # user 2026-11-27 「改成留在組字區」 - 2026-11-17 it went out right away)
+        self._type_symbol(sym, bool(self.config.symbols_stay_open), True, hold=True)
         return True
 
     def _key_symbols(self, ch, special):
@@ -4791,6 +6129,8 @@ class Composer:
             return
         self._settle_soft()
         self._loose_words = []  # (#60: what this pick's keeping frees, from the first keeping to the one after the refresh)
+        before_fragments = self._fragments_before()  # (#80 改了就忘)
+        before_contexts = self._context_pins_by_key()  # (#98: a spelling shown between its neighbours, picked away)
         action = self._cand_actions[i]
         picked = None  # (first syllable, count) of a phrase picked from the list
         shown = list(self.segments)  # when the user picked: what comes before stays (_keep_before)
@@ -4900,10 +6240,22 @@ class Composer:
             self.candidates, self._cand_actions = [], []
             self._take_name(action)
             self.caret = None
+        elif action[0] == "zhuyin_back":  # (#104: 好ㄉ back to 好2 - forgotten when sent, as from the bar)
+            self.candidates, self._cand_actions = [], []
+            self._settle_custom(sum(1 for t in self.tokens if t.kind == "zh" and t.start < action[1]))
+            _, _, back, mark = self._auto_zhuyin.get(action[1], (None, None, "x", None))
+            (self.forced if back else self.chinese).add(action[1])
+            if mark:  # (a mark goes back as it was shown, the label - 好， 好、 - not as the key typed, 好, : findings #428;
+                # to 標點記憶 the mark typed there, its default and side kept - findings #429)
+                self.fixed[action[1]] = (action[1] + 1, back)
+                self.mark_from[action[1]] = (action[1] + 1, mark[0], back, mark[1])
+            self._refresh()
         elif action[0] in ("bare", "shortcut"):
             _, start, symbols_ = action
+            word = None
             if action[0] == "bare":
                 self._learn_zhuyin_text(symbols_)
+                word = self._zhuyin_word_to_learn(start, symbols_)
             self.raw = self.raw[:start]
             self.forced = {i for i in self.forced if i < start}
             self.chinese = {i for i in self.chinese if i < start}
@@ -4917,8 +6269,14 @@ class Composer:
             if self.raw:
                 self._do_commit()
                 before = self.commit
+            if word:  # (#104: learned once the text before it went out as it was shown - findings #327)
+                self.user.learn_phrase(*word)
+                self.user.save()
             self.last_commit = None
             self._sent([symbols_])  # (sent right before the caret: 接續前文選字 reads it, in Traditional, #37)
+            self._sent_side = _text_side(symbols_) or self._sent_side  # (#112, findings #390)
+            self._sent_tail = symbols_[-1] if symbols_ and is_han(symbols_[-1]) else ""  # (#98)
+            self._sent_open = _still_open(self._sent_open, symbols_)  # (#112, findings #394)
             if action[0] == "shortcut" and self.user.simplified:  # (映射詞彙's text too, #32)
                 symbols_ = self.lexicon.script.to_simplified(symbols_)
             self.commit = before + symbols_
@@ -4931,7 +6289,10 @@ class Composer:
             self._keep_before_bar(start)
             if action[0] == "raw":
                 self._note_split_back(start)
-            if action[0] == "raw" and not self._note_code(start):
+            # (#115 findings #438: a key pressed with a syllable's put back - a片 of aqu04 read 面 - is as typed, the letter
+            # and the syllable after it, no code like mp3: noted so, learned twice it stays, as e; of e;e;)
+            stray = any(t.start == start and t.kind == "zh" and t.corrected == "stray" for t in self.tokens)
+            if action[0] == "raw" and (stray or not self._note_code(start)):
                 self._note_as_typed(start)
             self.taken.pop(start, None)
             self.forced.add(start)
@@ -4942,6 +6303,10 @@ class Composer:
         self._refresh()
         if picked and len(self.overrides.get(picked, ())) == 2:
             self._keep_before(picked[0], picked[1], self.segments, own=True)
+        if picked:  # (#80 改了就忘: a character picked away forgets the fragments it was sent in)
+            self._forget_fragments(picked, before_fragments)
+        if picked and before_contexts:
+            self._forget_contexts(before_contexts, picked)
         if picked and self.caret is not None and not from_bar:
             # the caret goes on past the word just changed (實作|頁面), like the ASUS IME
             zh = [t for t in self.tokens if t.kind == "zh"]
@@ -4979,6 +6344,7 @@ class Composer:
         without the picks."""
         halved = set()  # (once a sentence: a word the second time it is sent so, not twice in one)
         now = _chars(self.segments)
+        self._contexts_learned = []  # (#98: what context.json learned, for undo_commit)
         for s, l, p in before:
             if l < 2 or len(p) != l:
                 continue
@@ -5002,18 +6368,193 @@ class Composer:
                 # (what it now reads is half learned, a word the second time - as a pair,
                 # _learn_pairs - whether the old word was the user's or the dictionary's: 試 picked
                 # in 去世一下 taught only the character, and 去世 came again however often)
-                if self.user.phrase_count(key, text) < 1 and (key, text) not in halved:
-                    halved.add((key, text))
-                    self.user.learn_half(key, text)
+                ctx_key = key + "|" + self._context_around(s, s + l, now)
+                if self.user.phrase_count(key, text) < 1 and (ctx_key, text) not in halved:
+                    # (#98, the user 2026-11-28: with the characters around it, shown only between them again - not
+                    # into user.json, where 測是 of 當時測｜是可以 came everywhere: beta測是幾個版本; once a sentence in
+                    # each place)
+                    halved.add((ctx_key, text))
+                    self._contexts_learned += self.user.contexts.record(ctx_key, text)
+                    # (E3, the user 2026-11-30: picked in CONTEXT_SPREAD different neighbours - a word everywhere, as
+                    # 3.3.1 learned it: 冠霆 of a name after 我找｜說好｜請問)
+                    if self.user.contexts.places(key, text) >= CONTEXT_SPREAD:
+                        self.user.learn_phrase(key, text)
                 # the old word as the user taught it no longer counts: one only the user taught at
                 # once, one of the dictionary when the new one is a word (去世 picked back once
                 # kept its bonus, and 去試 never came again however often 試 was picked) - not for
-                # a pick made once (霧 in 事物, picked whole before: 事物 stays, not 事務 again)
-                if not self.lexicon.has(rd, p) or self.user.phrase_count(key, text) >= 1:
+                # a pick made once (霧 in 事物, picked whole before: 事物 stays, not 事務 again) - or
+                # when what it now reads is what is written there without it (#105: 選字 learned from 字
+                # picked in 選｜自, 自 picked back once: 選自 again, as it was learned with one pick)
+                if not self.lexicon.has(rd, p) or self.user.phrase_count(key, text) >= 1 or \
+                        self._written_without(rd, key, p, text):
                     self.user.forget_phrase(key, p)
                 continue
             self.user.learn_phrase(key, text)
             self.user.forget_phrase(key, p)
+
+    def _context_around(self, s, e, chars):
+        """#98: the neighbours of syllables s..e-1 for context.json - the character before (at the buffer's start the
+        last one sent, _sent_tail) and the one after, each a Chinese character of the same run; ^ / $ otherwise (the
+        start or the end, English, a digit or a mark beside: the evaluation's boundary). chars: syllable -> character."""
+        run = next(((a, b) for a, b in getattr(self, "runs", ()) if a <= s < b), None)
+        if run is None:
+            return "^$"
+        a, b = run
+        if s > a:
+            left = chars.get(s - 1, "")
+        else:
+            first = self.tokens[0] if self.tokens else None
+            left = self._sent_tail if a == 0 and first is not None and first.kind == "zh" else ""
+        right = chars.get(e, "") if e < b else ""
+        return (left if len(left) == 1 and is_han(left) else "^") + (right if len(right) == 1 and is_han(right) else "$")
+
+    def _pin_contexts(self):
+        """#98 (the user 2026-11-30: E3): a spelling learned across words (context.json) shown where the dictionary's
+        word reads with the neighbours it was learned with (_context_around, the text as converted) - no model asked (it
+        put names and the user's own spellings below the dictionary's). Kept as shown (KEPT, CONTEXT), not a pick:
+        nothing learned. True when one was pinned (read again)."""
+        self._context_keys = {}  # (s, l) of a spelling pinned -> (its key, it), for _pick's forgetting
+        memory = self.user.contexts
+        memory.enable(True)
+        if not memory.picks:
+            return False
+        chars = _chars(self.segments)
+        taken = {k for s, l in self.overrides for k in range(s, s + l)}
+        pinned = False
+        for s, l, p in list(self.segments):
+            if l < 2 or len(p) != l or any(k in taken for k in range(s, s + l)):
+                continue
+            key = "-".join(self.readings[s:s + l]) + "|" + self._context_around(s, s + l, chars)
+            x = memory.choice(key)
+            if x is None or x == p or len(x) != l:
+                continue
+            # (as _pin_kept: a character at a time where each is the dictionary's under its syllable, else a word of it -
+            # 測是 pinned whole read the text as zhuyin)
+            way = self._pin_way(list(self.readings[s:s + l]), list(x))
+            if way == "chars":
+                for k in range(l):
+                    self.overrides[(s + k, 1)] = ((self.readings[s + k],), x[k], KEPT, CONTEXT)
+            elif way == "phrase":
+                self.overrides[(s, l)] = (tuple(self.readings[s:s + l]), x, KEPT, CONTEXT)
+            else:
+                continue
+            self._context_keys[(s, l)] = (key, x)
+            pinned = True
+        # (findings #419: the neighbours it was learned with stay as shown - read again with it, 蔣 of 蔣冠霆 turned 獎 and
+        # the place no longer read 蔣＿＿; a Chinese character of the same run where nothing else is pinned)
+        covered = {k for a, n in self.overrides for k in range(a, a + n)}
+        for s, l in list(self._context_keys):
+            run = next(((a, b) for a, b in getattr(self, "runs", ()) if a <= s < b), None)
+            for k in (s - 1, s + l):
+                c = chars.get(k, "")
+                if run is not None and run[0] <= k < run[1] and k not in covered and len(c) == 1 and is_han(c):
+                    self.overrides[(k, 1)] = ((self.readings[k],), c, KEPT, CONTEXT)
+                    covered.add(k)
+        return pinned
+
+    def _context_pins_by_key(self):
+        """#98: the places noted (_context_keys) as (raw offset of their first syllable, count, the key, the spelling),
+        for _pick's forgetting (a pick may number the syllables otherwise - findings #378); then those held while a pick
+        or the bar beside them keeps them as shown (findings #404), still showing the spelling and still kept (each
+        syllable kept by a pick or the bar: Backspace and the keys typed again, a pick of the user's there, or another
+        key's CONTEXT pin is no held place - findings #406, #408)."""
+        starts = [t.start for t in self.tokens if t.kind == "zh"]
+        out = [(starts[s], l, key, x) for (s, l), (key, x) in getattr(self, "_context_keys", {}).items()
+               if s < len(starts)]
+        held = getattr(self, "_context_held", {})
+        if held:
+            have = {(a, l, key) for a, l, key, _ in out}
+            index = {a: n for n, a in enumerate(starts)}
+            chars = _chars(self.segments)
+            kept = {k for sp, v in self.overrides.items() if len(v) == 4 and (v[3] == BAR or v[3] not in BY_BAR)
+                    for k in range(sp[0], sp[0] + sp[1])}
+            for (a, l), (key, x) in sorted(held.items()):
+                s = index.get(a)
+                if (a, l, key) not in have and s is not None and all(k in kept for k in range(s, s + l)) and \
+                        "".join(chars.get(k, "") for k in range(s, s + l)) == x:
+                    out.append((a, l, key, x))
+        return out
+
+    def _hold_contexts(self, end):
+        """#98 (findings #404): the places noted before syllable end, held by raw offset as a pick or the bar after them
+        keeps them as shown: their neighbour may change, the key read there no more, and a pick on one still forgets it
+        (and sending it renews it)."""
+        starts = [t.start for t in self.tokens if t.kind == "zh"]
+        held = getattr(self, "_context_held", {})
+        for (s, l), (key, x) in getattr(self, "_context_keys", {}).items():
+            if s + l <= end and s < len(starts):
+                held[(starts[s], l)] = (key, x)
+        self._context_held = held
+
+    def _note_contexts(self):
+        """#98 (findings #399): every stretch shown as a spelling context.json remembers with its neighbours there,
+        counting at all (a word everywhere by E3 was picked once in each of its places), noted with its key, so a pick on
+        it forgets it there (_forget_contexts) - before, only one counting twice was. The pinned ones are noted already
+        (_pin_contexts)."""
+        memory = self.user.contexts
+        if not memory.picks:
+            return
+        chars = _chars(self.segments)
+        noted = getattr(self, "_context_keys", {})
+        for a, b in self.runs:
+            for s in range(a, b):
+                for e in range(s + 2, min(b, s + MAX_PHRASE_LEN) + 1):
+                    if any(k not in chars for k in range(s, e)):
+                        break
+                    if (s, e - s) in noted:
+                        continue
+                    rd = "-".join(self.readings[s:e])
+                    if not memory.has_readings(rd):
+                        continue
+                    text = "".join(chars[k] for k in range(s, e))
+                    key = rd + "|" + self._context_around(s, e, chars)
+                    if memory.count(key, text) > 0:
+                        noted[(s, e - s)] = (key, text)
+        self._context_keys = noted
+
+    def _touch_contexts(self, end):
+        """#98 (findings #400, #78): a spelling the memory shows between its neighbours (its choice there: a CONTEXT pin,
+        or one a pick or the bar after it keeps as shown - findings #403) sent as shown is used - its day today, as the
+        other memories (one sent every day faded away in 20 days without it); a place counted once (a word everywhere by
+        E3 shows there) is not. end: the syllables sent. Returns what it changed, as it was: for undo_commit."""
+        index = {t.start: n for n, t in enumerate(t for t in self.tokens if t.kind == "zh")}
+        changes = []
+        memory = self.user.contexts
+        for a, l, key, x in self._context_pins_by_key():  # (held ones too - findings #404)
+            s = index.get(a)
+            if s is not None and s + l <= end and memory.choice(key) == x:
+                changes += memory.touch(key, x)
+        return changes
+
+    def _forget_contexts(self, before, picked):
+        """#98: a spelling shown between its neighbours that a pick on it changed is forgotten there (the evaluation:
+        put right, what that context learned goes - 測是 picked back to 測試). A pick beside it leaves it (findings #398:
+        渴 picked for the 可 of 當時測是可以 forgot 測是 at 時可)."""
+        starts = {t.start: n for n, t in enumerate(t for t in self.tokens if t.kind == "zh")}
+        now = _chars(self.segments)
+        memory, gone = self.user.contexts, False
+        ps, pl = picked
+        for start, l, key, x in before:
+            s = starts.get(start)
+            if s is not None and s < ps + pl and ps < s + l and "".join(now.get(k, "") for k in range(s, s + l)) != x:
+                gone |= memory.forget_choice(key, x)
+        if gone:
+            memory.save()
+
+    def _written_without(self, readings, key, phrase, text):
+        """These syllables, alone, are written text when the user had not taught phrase (_learn_broken_words, #105: 選字
+        taught, 選自 without it - not 事霧 for 事物 taught: 事務 without it). Its count set to nothing for the while (not
+        forget_phrase: Simplified mode's memory stays as it is), put back after."""
+        if not self.user.learned(key, phrase):
+            return False
+        bucket = self.user.phrases[key]
+        saved = bucket[phrase]
+        bucket[phrase] = 0
+        try:
+            written = "".join(p for _, _, p in convert(readings, self.lexicon, self.user, {}, self.bigram))
+        finally:
+            bucket[phrase] = saved
+        return written == text
 
     def _learn_tone_variant_words(self, before):
         """A pick that makes, with the characters beside it, a word the dictionary writes with
@@ -5050,11 +6591,22 @@ class Composer:
             self.user.learn_phrase(key, text)
             self.user.forget_phrase(key, "".join(was[k] for k in range(s, e)))
 
+    def _drop_context_neighbours(self):
+        """findings #423: a neighbour pinned beside a context.json spelling (#419) is no spelling of its own: before a pick
+        keeps what was shown it goes, and the pick keeps it as any character shown, checked there (_keep_rest,
+        _keep_before) - turned into the pick's keeping with the spelling, it skipped those checks (测是咖哩, 裡 picked:
+        sent as ㄘㄜˋㄕˋㄍㄚㄌㄧˇ)."""
+        spans = getattr(self, "_context_keys", {})
+        self.overrides = {sp: v for sp, v in self.overrides.items()
+                          if not (len(v) == 4 and v[3] == CONTEXT
+                                  and not any(a <= sp[0] and sp[0] + sp[1] <= a + b for a, b in spans))}
+
     def _keep_rest(self, s, l):
         """A pick that broke a word (麽 for the 麼 of 什麼) leaves the rest of it as it was (什), not
         guessed again on its own (神): kept, like a pick, but nothing the user taught, and only as
         long as that pick is there. Where the rest makes a word with the pick in it, that word comes
         (時 in 事實: 適時; 紀 in 記錄: 紀錄); not one without it (玟 in 原住民: 原住玟, not 原著玟)."""
+        self._drop_context_neighbours()
         in_word = {a + k for a, b, q in self._convert_all() if b > 1 and a < s + l and s < a + b for k in range(b)}
         for a, b, q in self.segments:
             if len(q) != b or not (a < s + l and s < a + b) or (s <= a and a + b <= s + l):
@@ -5075,6 +6627,9 @@ class Composer:
         that word, as in _keep_rest (事實, 時 picked: 適時; 夏在, 載 picked: 下載), and is kept once
         that is settled (own: shown is then what the pick made). A character the dictionary does
         not have alone under its syllable is kept as its word."""
+        if not own:
+            self._drop_context_neighbours()
+        self._settle_custom(s)
         # (#60: nor a word with a syllable 注音自動校正 swapped within SWAP_WINDOW before the pick, or one a pick undid:
         # judged again with the pick, the whole word is written again - 台北市信義區, 趨 picked: 現役 if 信 goes back,
         # never 現義; a word kept held its reading, and an undone one kept never came back: 正在下載並, 仔 then 載
@@ -5100,6 +6655,11 @@ class Composer:
             loose |= {k for a, b, q in shown if any(a <= x < a + b for x in loose) for k in range(a, a + b)}
             self.overrides = {sp: v for sp, v in self.overrides.items()
                               if len(v) == 2 or not any(sp[0] <= k < sp[0] + sp[1] for k in loose)}
+            # (#98, findings #398: a spelling shown between its neighbours before the pick stays as shown, kept by it as
+            # the rest - its neighbour picked, the memory's key read there no more and it went back to the word)
+            self._hold_contexts(s)
+            self.overrides = {sp: v[:3] + ((s, l),) if len(v) == 4 and v[3] == CONTEXT and sp[0] + sp[1] <= s else v
+                              for sp, v in self.overrides.items()}
         for a, b, q in stood:
             self._keep_as_shown(a, q, [k for k in range(a, min(a + b, s))], (s, l))
         in_word = set()
@@ -5111,6 +6671,20 @@ class Composer:
             # the search, the characters before the pick were guessed again once what stands
             # before them was kept - 鐸之, 汁 picked: 多汁, not 奪汁)
             chars = {a + k: q[k] for a, b, q in now if len(q) == b for k in range(b)}
+            # (#106: the other-tone words are looked for in what is guessed without the reading share, as before it -
+            # 多 typed ㄉㄨㄛˊ is a rare reading the share keeps out of the pair, and 鐸之, 汁 picked, is 多汁 as in
+            # 3.3.1; anything else as in 3.3.1 too: 人士, 事 picked, stays 人事, findings #367. Guessed again only where
+            # such a word has a reading the share takes, so picks stay as quick)
+            shared = getattr(self.lexicon, "shared_readings", None)
+            if shared and any(self.lexicon.other_tone_shares(self.readings[x:e]) for a, b in self.runs
+                              for x in range(a, min(s, b))
+                              for e in range(max(x + 2, s + l), min(b, x + MAX_PHRASE_LEN) + 1)):
+                self.lexicon.shared_readings = frozenset()
+                try:
+                    plain = self._convert_all()
+                finally:
+                    self.lexicon.shared_readings = shared
+                chars = {a + k: q[k] for a, b, q in plain if len(q) == b for k in range(b)}
             for a, b in self.runs:
                 for x in range(a, min(s, b)):
                     for e in range(max(x + 2, s + l), min(b, x + MAX_PHRASE_LEN) + 1):
@@ -5147,8 +6721,10 @@ class Composer:
         """A pick from the bar above the text (how the keys from `start` are read): what is shown
         before them stays, as before a pick from the candidates (_keep_before; 搬移師no, ㄙㄟ
         picked for no: 班遺失㩙). Called before the keys are read again."""
+        self._drop_context_neighbours()
         self._settle_soft()
         before = sum(1 for t in self.tokens if t.kind == "zh" and t.start < start)
+        self._settle_custom(before)
         # (a pick or a word of Tab's on those keys goes with them: what it kept before them is the
         # bar's now, and so is its own part before them - 逐字編及, the bar on 及: 逐字邊)
         going = {sp for sp in self.overrides if sp[0] + sp[1] > before}
@@ -5158,6 +6734,10 @@ class Composer:
         self._put_back()
         going = {sp for sp in self.overrides if sp[0] + sp[1] > before}
         self.overrides = {sp: v if len(v) == 2 or v[3] not in going else v[:3] + (BAR,)
+                          for sp, v in self.overrides.items()}
+        # (#98, findings #398: a spelling shown between its neighbours before those keys stays, kept by the bar)
+        self._hold_contexts(before)
+        self.overrides = {sp: v[:3] + (BAR,) if len(v) == 4 and v[3] == CONTEXT and sp[0] + sp[1] <= before else v
                           for sp, v in self.overrides.items()}
         for a, b, q in list(self.segments):
             if len(q) == b and a < before:  # (of the word those keys are in, the part before them)
@@ -5188,6 +6768,11 @@ class Composer:
         just looked at); not a name picked once (你郝), nor a pick inside a word or next to a
         character of one (自訂 + 蟲: no 訂蟲); not where both are picked (_learn_group). The pair is
         learned for good as any word (corrected back, it is forgotten: _learn_broken_words).
+        A pick that joins it with characters on their own into a word of the dictionary (#105: 選｜自, 字
+        picked, reads 選字) teaches that word, a whole pick as one picked from the list: else nothing did -
+        the dictionary was left to write it, and the next time it wrote 選｜自 again however often 字 was
+        picked. Every other character of the word on its own before and not picked (not where both are
+        picked, nor around a word), any length, once a sentence.
         before: what it would be without the picks."""
         alone = {s for s, l, p in before if l == 1 and len(p) == 1}
         now = {s for s, l, p in self.segments if l == 1 and len(p) == 1}
@@ -5195,7 +6780,10 @@ class Composer:
         picked = {s for (s, l), v in self.overrides.items() if len(v) == 2 for s in range(s, s + l)}
         done = set()
         for (s, l), v in sorted(self.overrides.items()):
-            if len(v) != 2 or l != 1 or s not in alone or s not in now or was.get(s) == chars.get(s):
+            if len(v) != 2 or l != 1 or s not in alone or was.get(s) == chars.get(s):
+                continue
+            if s not in now:
+                self._learn_joined_word(s, alone, picked, done)
                 continue
             for a, b in ((s - 1, s), (s, s + 1)):
                 other = a if b == s else b
@@ -5212,6 +6800,23 @@ class Composer:
                 continue
             done.add((key, text))
             self.user.learn_half(key, text)
+
+    def _learn_joined_word(self, s, alone, picked, done):
+        """_learn_pairs: the character picked at s is now inside a word of the dictionary whose other characters
+        were each on their own and not picked (#105): that word, learned as a pick."""
+        seg = next(((a, b, p) for a, b, p in self.segments if a <= s < a + b), None)
+        if seg is None:
+            return
+        a, b, p = seg
+        if b < 2 or len(p) != b or any(k != s and (k not in alone or k in picked) for k in range(a, a + b)) or \
+                not any(x <= a and a + b <= y for x, y in self.runs):
+            return
+        rd = self.readings[a:a + b]
+        key = "-".join(rd)
+        if (key, p) in done or not self.lexicon.has(rd, p):
+            return
+        done.add((key, p))
+        self.user.learn_phrase(key, p)
 
     def _like_a_name(self, readings, text):
         """What _learn_spans, _learn_beside_words and _learn_what_learning_changed may learn: it starts
@@ -5344,24 +6949,32 @@ class Composer:
     def _do_commit(self):
         undo = dict(raw=self.raw, forced=set(self.forced), chinese=set(self.chinese), breaks=set(self.breaks),
                     exact=set(self.exact), term_picks=dict(self.term_picks),
-                    fixed=dict(self.fixed), taken=dict(self.taken), pending=dict(self.pending), mark_from=dict(self.mark_from),
+                    fixed=dict(self.fixed), taken=dict(self.taken), pending=dict(self.pending), mark_from=dict(self.mark_from), pair_from=dict(self.pair_from),
                     literal=set(self.literal), caps=set(self.caps), overrides=dict(self.overrides),
                     digits_as_zhuyin=self.digits_as_zhuyin,
                     context_word=self.context_word, after_english=self.after_english, lm_context=self.lm_context,
-                    lm_units=self.lm_units, syllables=[(t.start, t.raw) for t in self.tokens if t.kind == "zh"],
+                    lm_units=self.lm_units, _sent_text=list(self._sent_text),
+                    syllables=[(t.start, t.raw) for t in self.tokens if t.kind == "zh"],
                     # (中日混打: the context it was typed after and its picks - findings #175)
-                    _ja_context=self._ja_context, _ja_lm_context=self._ja_lm_context, _ja_sent=self._ja_sent, _ja_predicted=dict(self._ja_predicted), _ja_pins={k: (v[0], list(v[1])) for k, v in self._ja_pins.items()})
+                    _ja_context=self._ja_context, _ja_lm_context=self._ja_lm_context, _ja_sent=self._ja_sent, _sent_side=self._sent_side, _sent_tail=self._sent_tail, _context_held=dict(getattr(self, "_context_held", {})), _sent_open=self._sent_open, _ja_predicted=dict(self._ja_predicted), _ja_pins={k: (v[0], list(v[1])) for k, v in self._ja_pins.items()})
         learned = []  # what this commit taught, as it was before: for undo_commit to put back
         self.user.simp_dropped = []  # (what a pick in Traditional mode takes of Simplified mode's memory, #32)
         terms = self._learn_terms(save=False)  # (saved with the picks below: one save a commit, #32)
         # (#78: what is sent as the memory had it is used - before the picks below learn, so undo puts back in turn)
         touched = self.user.touch_phrases(self._sent_units(len(self.raw)))
-        if (terms or touched) and not self.overrides:
+        zhuyin_words = self._learn_sent_zhuyin_words(len(self.raw))  # (#104)
+        zhuyin_words = self._forget_sent_zhuyin_words(len(self.raw)) or zhuyin_words
+        if (terms or touched or zhuyin_words) and not self.overrides:
             self.user.save()
+        contexts = []  # (#98: what context.json learned, for undo_commit)
         if self.overrides:
+            touched_contexts = self._touch_contexts(len(self.readings))  # (#98, findings #400: before the picks learn)
             before = (copy.deepcopy(self.user.phrases), copy.deepcopy(self.user.phrase_used))
             before_picks = self._convert_all({})
             self._learn_broken_words(before_picks)
+            contexts = touched_contexts + self._contexts_learned  # (#98)
+            if contexts:
+                self.user.contexts.save()
             self._learn_tone_variant_words(before_picks)
             self._learn_overrides()
             self._learn_pairs(before_picks)
@@ -5375,26 +6988,35 @@ class Composer:
             self._ja_finishing = True  # (中日混打: the romaji still pending at the end made kana - kon: こん, #36)
             self._render()
         text = self.composition
+        sent_text = self._token_text()  # (#48: Traditional, the marks as shown)
         zh_punct = zhuyin_punct(self.table)
         if last and last.kind == "partial" and last.raw in zh_punct and self._chinese_before(last):
             # "你好," + Enter: the comma was never going to be ㄝ
             shown = last.value if self.config.preview == "zhuyin" else last.raw
-            text = text[:len(text) - len(shown)] + self._lit_text(zh_punct[last.raw], last.raw)
-        self._remember(text)
+            mark = self._lit_text(zh_punct[last.raw], last.raw, tok=last)
+            text = text[:len(text) - len(shown)] + mark
+            sent_text = sent_text[:len(sent_text) - len(shown)] + mark  # (#48: the mark sent, Neon's F2 in consult)
+        self._remember(self._unpasted(text))
         # what is sent ends the sentence: the English at its end is not the next one's (Codex + Enter,
         # then co nk4 is 黑色, not co 色; look up 還是 reads its look within the sentence)
         self.after_english = False
         self.context_word = self.segments[-1][2] if last and last.kind == "zh" and self.segments else None
         self._ja_context = self._ja_context_after(last) if self.ja is not None else -1  # (中日混打, plan 5)
         self._ja_sent = self._ends_japanese(last)
+        self._sent_side = _text_side(text, self._ja_sent) or self._sent_side  # (#112)
+        tail = self.segments[-1][2][-1:] if last and last.kind == "zh" and self.segments else ""
+        self._sent_tail = tail if tail and is_han(tail) else ""  # (#98: as converted, Traditional)
+        self._sent_open = _still_open(self._sent_open, text)  # (#112, findings #394)
         self._ja_lm_context = self._ja_lm_after(last) if self.ja is not None else ""  # (plan 5b)
-        self._sent((p for _, _, p in self.segments), self._token_units())  # (接續前文選字, #37)
+        self._sent((p for _, _, p in self.segments), self._token_units(), sent_text)  # (接續前文選字, #37)
         corrected = self._touch_corrections(len(self.raw)) + self._learn_corrections(len(self.raw))
         marks = self._learn_marks(len(self.raw))  # (標點記憶, #83)
         ja_learned = self._ja_learn(len(self.raw))  # (中日混打's phrases, #36 plan 6)
+        fragments = self._learn_fragments(len(self.raw))  # (#80: for Tab)
         self._clear_input()
         self.commit = text
-        self.last_commit = (text, undo, learned, corrected, terms, self.user.simp_dropped, touched, marks, ja_learned)
+        self.last_commit = (text, undo, learned, corrected, terms, self.user.simp_dropped, touched, marks, ja_learned,
+                            fragments, contexts)
 
     def _learn_terms(self, save=True, end=None):
         """簡體輸出 (#32): each Mainland word picked here is learned for its Taiwan phrase; the Taiwan phrase picked
@@ -5447,8 +7069,8 @@ class Composer:
             return t.orig, None, None
         if t.corrected == "tone" and r in self.table.toned_forms(t.raw):
             return r, t.orig, t.corrected  # (the tone of the pick, not the one the sentence now prefers)
-        if t.corrected == "adjacent" and r in self.table.adjacent_parses(t.raw):
-            return r, t.orig, t.corrected  # (#61: si3 picked as 妳's ㄋㄧˇ, not the ㄋㄚˇ of 那是 typed on)
+        if t.corrected in ("adjacent", "stray") and r in _guess_readings(self.table, t):
+            return r, t.orig, t.corrected  # (#61: si3 picked as 妳's ㄋㄧˇ, not the ㄋㄚˇ of 那是 typed on; #115 the same)
         if not t.corrected and (r in self.table.adjacent_parses(t.raw) or r in self.table.nasal_swaps(t.value)):
             return r, t.value, "valid"  # (ㄣ/ㄥ too, #38)
         return None
@@ -5667,7 +7289,7 @@ class Composer:
         for its last word open."""
         if self.raw or not self.last_commit:
             return ""
-        text, undo, learned, corrected, terms, dropped, touched, marks, ja_learned = self.last_commit
+        text, undo, learned, corrected, terms, dropped, touched, marks, ja_learned, fragments, contexts = self.last_commit
         self.last_commit = None
         syllables = undo.pop("syllables")  # (the syllables the picks are numbered by)
         for name, value in undo.items():
@@ -5693,11 +7315,40 @@ class Composer:
             self.user.ja_phrases.restore(ja_learned[0])
         if ja_learned and ja_learned[1]:  # (...and its picks, plan 7)
             self.user.ja_picks.restore(ja_learned[1])
+        if fragments:  # (#80: the fragments sent)
+            self.user.zh_fragments.restore(fragments)
+            self.user.zh_fragments.save()
+        if contexts:  # (#98: the spellings learned with their neighbours)
+            self.user.contexts.restore(contexts)
+            self.user.contexts.save()
         self.caret = None
         self.commit = ""
         self._refresh(syllables)
-        self._open_candidates()
+        self._open_candidates(end_mark=False)  # (the last word's list, a mark at the end or not: findings #234)
         return text
+
+    def _unpasted(self, text):
+        """text (what is shown from the start, or a head of it) with what was pasted (#107: mark_from "paste") as
+        spaces, and the whole run of ASCII around it (english_words_in's piece): nothing pasted is learned as an English
+        word or an e-mail (README 學習紀錄與隱私, findings #370), nor the half typed of an address, path or e-mail - config
+        typed and .json pasted, john and @example.com (findings #377)."""
+        if not any(v[3] == "paste" for v in self.mark_from.values()):
+            return text
+        out, pos = list(text), 0
+        for t in self.tokens:
+            if pos >= len(out):
+                break
+            w = self._width(t)
+            v = self._mark_entry(t)
+            if v is not None and v[3] == "paste":
+                a, b = pos, min(pos + w, len(out))
+                while a > 0 and "!" <= out[a - 1] <= "~":
+                    a -= 1
+                while b < len(out) and "!" <= out[b] <= "~":
+                    b += 1
+                out[a:b] = " " * (b - a)
+            pos += w
+        return "".join(out)
 
     def _remember(self, text):
         if not self.config.remember_words or self.ja is not None:  # (中日混打 types no English: nothing learned, #36)
@@ -5724,7 +7375,7 @@ class Composer:
                                self.after_english, self.digits_as_zhuyin, self.literal, chinese, self.fixed,
                                self.lexicon, self.breaks, self.exact, self.taken, self.bigram, self._lm(),
                                self._sent_context(), self._context_len(), _knows_english(self._lm()),
-                               self._lit_keys(), self.config.completion, self._picks, self.ja)
+                               self._lit_keys(), self.config.completion, self._picks, self.ja, self._check_bound())
         self._marks_before_symbols()
         return self.tokens
 
@@ -5831,8 +7482,13 @@ class Composer:
                 self.tokens = trial
                 self.readings = [t.value for t in trial if t.kind == "zh"]
                 self.segments = self._convert_all({})
-                units = self._token_units(got[2])
-                score = lm.units_logp(units) + SPLIT_UNIT_Q * len(units) + (SPLIT_MARGIN_Q if n == 0 else 0)
+                if _knows_boundaries(lm):  # (#48: read as shown, marks too; the length counts the text alone)
+                    units = "".join(boundary_units(self._token_text(got[2])))
+                    length = _text_units(units)
+                else:
+                    units = self._token_units(got[2])
+                    length = len(units)
+                score = lm.units_logp(units) + SPLIT_UNIT_Q * length + (SPLIT_MARGIN_Q if n == 0 else 0)
                 if best is None or score > best:
                     best, pick = score, (trial, ch, fo)
             if pick is not None:
@@ -5868,6 +7524,8 @@ class Composer:
     def _auto_commit(self):
         """The whole sentence (Chinese, English, symbols) stays until Enter, like
         the ASUS IME; only a very long one sends its older part."""
+        if getattr(self, "_typing_over", False):
+            return  # (a closing key that may be taken back: after _drop_doubled_closer, findings #272)
         last = self.tokens[-1] if self.tokens else None
         if last and last.kind == "zh" and len(self.raw) > MAX_RAW:
             self._commit_head()
@@ -5880,8 +7538,21 @@ class Composer:
         if not starts:
             return
         b = next((s for s in starts if len(self.raw) - zh[s].start <= MAX_RAW), starts[-1])
-        tok = zh[b]
+        self._commit_until(zh[b].start)
+
+    def _commit_until(self, cut):
+        """Send the text being typed up to raw offset cut - a token's start, never inside a phrase: what is sent learns
+        as the oldest phrases of a long sentence always did, what stays is read again from its keys with its picks.
+        _commit_head: those oldest phrases; paste (#107): up to the end of what was pasted, or the oldest part."""
+        zh = [t for t in self.tokens if t.kind == "zh"]
+        b = sum(1 for t in zh if t.start < cut)
+        upto = sum(self._width(t) for t in self.tokens if t.start < cut)  # (the characters sent)
+        learn = self._unpasted(self.composition[:upto])  # (before mark_from moves along below - findings #370)
+        sent = self.composition[:upto]  # (#112: its side, once the Japanese side is known below)
+        sent_text = self._token_text(cut)  # (#48: as shown now - before _sent_side and the marks move, findings #457)
         head_overrides = {sp: v for sp, v in self.overrides.items() if sp[0] + sp[1] <= b}
+        if self._touch_contexts(b):  # (#98, findings #400: the spellings shown between their neighbours sent: used)
+            self.user.contexts.save()
         # 簡體輸出 (#32): the Mainland words in what is sent are learned; the others move with their phrases
         terms = self._learn_terms(save=False, end=b)
         self.term_picks = {(s - b, l): v for (s, l), v in self.term_picks.items() if s >= b}
@@ -5895,39 +7566,55 @@ class Composer:
                           for (s, l), v in self.overrides.items() if s >= b}
         self.replaced = {}
         self._drop_orphans()
-        if self.user.touch_phrases(self._sent_units(tok.start)):  # (#78)
+        touched = self.user.touch_phrases(self._sent_units(cut))  # (#78)
+        zhuyin_words = self._learn_sent_zhuyin_words(cut)  # (#104)
+        zhuyin_words = self._forget_sent_zhuyin_words(cut) or zhuyin_words
+        if zhuyin_words or touched:
             self.user.save()
-        self._touch_corrections(tok.start)
-        self._learn_corrections(tok.start)  # (what is sent of them, while the marks are where they were)
-        self._learn_marks(tok.start)  # (標點記憶, #83)
-        self._ja_learn(tok.start)  # (中日混打's phrases, #36 plan 6)
-        self.forced = {i - tok.start for i in self.forced if i >= tok.start}
-        self.chinese = {i - tok.start for i in self.chinese if i >= tok.start}
-        self.breaks = {i - tok.start for i in self.breaks if i >= tok.start}
-        self.exact = {i - tok.start for i in self.exact if i >= tok.start}
-        self.literal = {i - tok.start for i in self.literal if i >= tok.start}
-        self.caps = {i - tok.start for i in self.caps if i >= tok.start}
-        self.fixed = {a - tok.start: (b - tok.start, t) for a, (b, t) in self.fixed.items() if a >= tok.start}
-        self.taken = {a - tok.start: (b - tok.start, r) for a, (b, r) in self.taken.items() if a >= tok.start}
-        self.mark_from = {a - tok.start: (v[0] - tok.start,) + v[1:] for a, v in self.mark_from.items() if a >= tok.start}
-        self.pending = {x - tok.start: v for x, v in self.pending.items() if x >= tok.start}
+        self._touch_corrections(cut)
+        self._learn_corrections(cut)  # (what is sent of them, while the marks are where they were)
+        self._learn_marks(cut)  # (標點記憶, #83)
+        self._ja_learn(cut)  # (中日混打's phrases, #36 plan 6)
+        self._learn_fragments(cut)  # (#80: for Tab)
+        self.forced = {i - cut for i in self.forced if i >= cut}
+        self._context_held = {(a - cut, l): v for (a, l), v in getattr(self, "_context_held", {}).items()
+                              if a >= cut}  # (#98, findings #404)
+        self.chinese = {i - cut for i in self.chinese if i >= cut}
+        self.breaks = {i - cut for i in self.breaks if i >= cut}
+        self.exact = {i - cut for i in self.exact if i >= cut}
+        self.literal = {i - cut for i in self.literal if i >= cut}
+        self.caps = {i - cut for i in self.caps if i >= cut}
+        self.fixed = {a - cut: (b - cut, t) for a, (b, t) in self.fixed.items() if a >= cut}
+        self.taken = {a - cut: (b - cut, r) for a, (b, r) in self.taken.items() if a >= cut}
+        self.mark_from = {a - cut: (v[0] - cut,) + v[1:] for a, v in self.mark_from.items() if a >= cut}
+        self.pair_from = {c - cut: o - cut for c, o in self.pair_from.items() if o >= cut}
+        self.pending = {x - cut: v for x, v in self.pending.items() if x >= cut}
         if self.ja is not None:  # (中日混打, plan 5: what stays starts after the last token sent - its picks still on)
-            before_tok = next((x for x in reversed(self.tokens) if x.start < tok.start), None)
+            before_tok = next((x for x in reversed(self.tokens) if x.start < cut), None)
             self._ja_context = self._ja_context_after(before_tok)
             self._ja_lm_context = self._ja_lm_after(before_tok)
             self._ja_sent = self._ends_japanese(before_tok)
-        self._ja_pins = {x - tok.start: v for x, v in self._ja_pins.items() if x >= tok.start}  # (findings #165)
-        self._ja_predicted = {x - tok.start: v for x, v in self._ja_predicted.items() if x >= tok.start}
-        self.context_word = next(p for s, l, p in self.segments if s + l == b)
-        self._sent((p for s, l, p in self.segments if s + l <= b), self._token_units(tok.start))  # (#37)
+        self._sent_side = _text_side(sent, self._ja_sent) or self._sent_side  # (#112)
+        last_sent = next((x for x in reversed(self.tokens) if x.start < cut), None)
+        tail = next((p for s, l, p in self.segments if s + l == b), "")[-1:] if last_sent and last_sent.kind == "zh" else ""
+        self._sent_tail = tail if tail and is_han(tail) else ""  # (#98)
+        self._sent_open = _still_open(self._sent_open, sent)  # (#112, findings #394)
+        self._ja_pins = {x - cut: v for x, v in self._ja_pins.items() if x >= cut}  # (findings #165)
+        self._ja_predicted = {x - cut: v for x, v in self._ja_predicted.items() if x >= cut}
+        self.context_word = next((p for s, l, p in self.segments if s + l == b), None)
+        self._sent((p for s, l, p in self.segments if s + l <= b), self._token_units(cut), sent_text)  # (#37)
         self.after_english = False
-        self.commit = self.composition[:self._syl_offset(b)]
+        self.commit = self.composition[:upto]
         # what is sent may teach an English word (mochi, sent the second time): the rest may read
         # otherwise (mochi5p -> mochi真, a syllable more), so the picks follow their keys
-        before = ([t.start - tok.start for t in zh[b:]], dict(self.overrides))
-        self._remember(self.commit)
-        self.raw = self.raw[tok.start:]
-        self._refresh([(t.start - tok.start, t.raw) for t in zh[b:]])
+        before = ([t.start - cut for t in zh[b:]], dict(self.overrides))
+        self._remember(learn)
+        self.raw = self.raw[cut:]
+        if self.caret is not None:  # (it follows what stays: after a paste, at the end of it - findings #371)
+            self.caret = max(0, self.caret - cut)
+            if self.caret >= len(self.raw):
+                self.caret = None
+        self._refresh([(t.start - cut, t.raw) for t in zh[b:]])
         self._picks_back(before)
 
     # ---- key entry point ---------------------------------------------------
@@ -5945,6 +7632,40 @@ class Composer:
             self._refresh()
         if ch is not None:  # (special keys carry no Caps Lock state)
             self.caps_lock = caps
+        pair = self._empty_pair() if special == "BACK" and not self.candidates and self.fill is None and \
+            (self.symbol_page is None or self.config.symbols_stay_open) and self.repl_index < 0 else None
+        if pair:
+            # (#97, the user 2026-11-29: Backspace between a pair with nothing between - 「|」 - takes both, right after
+            # Tab or a closing key made it too (in place of findings #253's closing bracket alone), 符號鍵盤選完不關's
+            # keyboard open too, which stays open (findings #350: 「也一起刪」); something between, or Del: as ever)
+            opener, closer = pair
+
+            def take():
+                self._splice(opener, closer.start + len(closer.raw))
+                self.caret = opener if opener < len(self.raw) else None
+            self._keep_picks_around(opener, take)
+            self._render()
+            return True
+        if ch in CLOSE_KEYS and not getattr(self, "_typing_over", False):
+            # (#97: 「 then 」 - the caret between them. Right after its opening bracket the pair comes first - [ typed in a
+            # [] closed before, then ]: [[|]] - unless the closing bracket after the caret was joined for that very opening
+            # bracket (Tab's, a pair made: (len( Tab, then ): past it): findings #335 #341)
+            if self._empty_pair() is None and self._pair_close(ch):
+                return True
+            if self._type_over(ch):
+                return True
+            if self._pair_close(ch):
+                return True
+            if self._romaji_before_caret():  # (findings #261-#265: typed as ever, then a doubled closer goes)
+                at, saved = self.caret, self._picks_state()
+                self._typing_over = True
+                try:
+                    done = self.key(ch, special, caps)
+                finally:
+                    self._typing_over = False
+                self._drop_doubled_closer(at, saved)
+                self._auto_commit()  # (held while it went in: only if it stayed and the text is too long, #272)
+                return done
         if special == "CTRL_BACK" and (self.fill is not None or self.symbol_page is not None or self.candidates or
                                        self.repl_index >= 0):
             special = "BACK"  # (#86: a box open takes it as Backspace)
@@ -5965,18 +7686,24 @@ class Composer:
                 self.commit = FULL_SPACE
                 return True
             return False            # plain space goes straight through
-        if not self.raw and not ch.isalnum() and ch not in self.table.keymap and ch not in symbols.OPEN_KEYS:
-            # nothing being typed, and a key that is neither zhuyin nor English ([ ' = ?):
-            # out right away, like the ASUS IME (in a sentence it stays, to go with it)
-            base = self._lit_base(PUNCT.get(ch, ch), ch)
+        if not self.raw and not ch.isalnum() and ch not in self.table.keymap and ch not in symbols.OPEN_KEYS and \
+                ch not in PUNCT:
+            # nothing being typed, and a key that is neither zhuyin nor English nor has a Chinese mark (@ # $ = ~):
+            # out right away, like the ASUS IME (in a sentence it stays, to go with it); one with a Chinese mark
+            # ([ ( ? ...) stays in the text being typed, ↓ swaps it, an opening bracket takes Tab (#97, the user
+            # 2026-11-27)
+            base = self._lit_base(ch, ch)  # (no key with a Chinese mark reaches here since #97: findings #257)
             japanese = self._japanese_side()
             text = base if japanese else self._remembered(base)  # (findings #186)
-            self.commit = to_full_width(text) if self.config.full_width and ch not in PUNCT else text
+            self.commit = to_full_width(text) if self.config.full_width else text
             self._touch_mark(base, text)  # (標點記憶 used, #83 / #78)
             self.context_word = None
             self._ja_context = -1
             self._ja_lm_context = ""
             self._ja_sent = japanese  # (findings #189)
+            self._sent_side = _text_side(text, japanese) or self._sent_side  # (#112)
+            self._sent_tail = ""  # (#98: a mark)
+            self._sent_open = _still_open(self._sent_open, text)  # (#112, findings #394)
             self.after_english = False
             return True
         if ch in symbols.OPEN_KEYS:  # (` opens it anywhere, `` types a `)
@@ -5993,7 +7720,9 @@ class Composer:
             at = self.caret
             # before a Chinese character: it stays that character, the keys typed don't
             # join its keys (你 typed before 頁 of 頁面 is 你頁面, not 涅以面), like the ASUS IME
-            before_zh = any(t.start == at and t.kind in ("zh", "fix") for t in self.tokens)
+            # (not a 注音文 read from memory or 個人詞庫: read again after it, the mark taken for a pick-back - findings #331)
+            before_zh = any(t.start == at and t.kind in ("zh", "fix") and t.start not in self._auto_zhuyin
+                            for t in self.tokens)
             self._splice(at, at, ch)
             if before_zh:
                 self.chinese.add(at + 1)
@@ -6019,7 +7748,8 @@ class Composer:
             self.literal.add(len(self.raw))
             self.raw += ch
         else:  # typed in the middle: in at the caret, like any other key
-            before_zh = any(t.start == self.caret and t.kind in ("zh", "fix") for t in self.tokens)
+            before_zh = any(t.start == self.caret and t.kind in ("zh", "fix") and t.start not in self._auto_zhuyin
+                            for t in self.tokens)  # (findings #331)
             at = self._insert_key(ch)
             if before_zh:
                 self.chinese.add(at + 1)
@@ -6038,6 +7768,7 @@ class Composer:
         here = len(stops) if self.caret is None else stops.index(self.caret)
         if special == "ENTER":
             self._do_commit()
+            self._sent_add(None)  # (#48: an Enter that sends ends a line - a pause, ENTER_MARK, to a model reading it)
         elif special == "ESC":
             self._clear_input()
         elif special == "CTRL_BACK":

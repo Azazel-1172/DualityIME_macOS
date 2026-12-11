@@ -1,5 +1,5 @@
 {
-  "_about": "#65 記憶清單: what the engine's memory_list() and the settings tool's memory op list for this folder on day 20800 (both are tested against this file). Rows newest first (day, nulls last); counts faded (each full 20 days unused halve them: 台灣, 20 days, 4 → 2), rounded, at least 1; e-mails never fade. Left out: kubernetes and recieve (fewer than 2 uses faded), xi3 (a tie), zz9 (one pick), 影片→視頻 (one pick). 標點 (#83): 「→『 (3 against 1) and ，→、 (4, 30 days: 2); left out ？ (a tie), （→【 (one pick), 。 (the default itself winning). ja: 選字學習 (ja_picks.json) and 常打的詞組 (ja_phrases.json) in effect, #36 plan 7.",
+  "_about": "#65 記憶清單: what the engine's memory_list() and the settings tool's memory op list for this folder on day 20800 (both are tested against this file). Rows newest first (day, nulls last); counts faded (each full 20 days unused halve them: 台灣, 20 days, 4 → 2), rounded, at least 1; e-mails never fade. Left out: kubernetes and recieve (fewer than 2 uses faded), xi3 (a tie), zz9 (one pick), 影片→視頻 (one pick). 標點 (#83): 「→『 (3 against 1) and ，→、 (4, 30 days: 2); left out ？ (a tie), （→【 (one pick), 。 (the default itself winning). ja: 選字學習 (ja_picks.json) and 常打的詞組 (ja_phrases.json) in effect, #36 plan 7. tab (#80): the fragments Tab suggests (zh_fragments.json) sent twice or more - 照建議 (3) and 神經 (2, 10 days); left out 我們 (once) and 好的 (4, 40 days: 1).",
   "picks": [
     {"kind": "pick", "key": "ㄋㄧˇ", "value": "妳", "shown": "妳", "reading": "ㄋㄧˇ", "count": 3, "day": 20795, "note": ""},
     {"kind": "pick", "key": "ㄊㄞˊ-ㄨㄢ", "value": "台灣", "shown": "台灣", "reading": "ㄊㄞˊ ㄨㄢ", "count": 2, "day": 20780, "note": ""},
@@ -27,6 +27,15 @@
     {"kind": "ja_phrase", "key": "ありがとう", "value": "ありがとう", "shown": "ありがとう", "reading": "ありがとう", "count": 3, "day": 20799, "note": "常打的詞組"},
     {"kind": "ja_pick", "key": "はし", "value": "箸", "shown": "箸", "reading": "はし", "count": 1, "day": 20795, "note": "選字"},
     {"kind": "ja_pick", "key": "あめ", "value": "飴", "shown": "飴", "reading": "あめ", "count": 2, "day": 20790, "note": "選字"}
+  ],
+  "tab": [
+    {"kind": "zh_fragment", "key": "ㄓㄠˋ-ㄐㄧㄢˋ-ㄧˋ", "value": "照建議", "shown": "照建議", "reading": "ㄓㄠˋ ㄐㄧㄢˋ ㄧˋ", "count": 3, "day": 20799, "note": ""},
+    {"kind": "zh_fragment", "key": "ㄕㄣˊ-ㄐㄧㄥ", "value": "神經", "shown": "神經", "reading": "ㄕㄣˊ ㄐㄧㄥ", "count": 2, "day": 20790, "note": ""}
+  ],
+  "context": [
+    {"kind": "context", "key": "ㄘㄜˋ-ㄕˋ|時可", "value": "測是", "shown": "測是", "reading": "ㄘㄜˋ ㄕˋ", "count": 2, "day": 20798, "note": "時＿＿可"},
+    {"kind": "context", "key": "ㄋㄧˇ-ㄏㄠˇ|^$", "value": "你郝", "shown": "你郝", "reading": "ㄋㄧˇ ㄏㄠˇ", "count": 3, "day": 20795, "note": "開頭＿＿結尾"},
+    {"kind": "context", "key": "ㄐㄧˊ-ㄒㄧㄤˊ|𠮷$", "value": "吉祥", "shown": "吉祥", "reading": "ㄐㄧˊ ㄒㄧㄤˊ", "count": 2, "day": 20790, "note": "𠮷＿＿結尾"}
   ],
   "simplified": [
     {"kind": "simp_pick", "key": "ㄓㄜˋ", "value": "這", "shown": "這", "reading": "ㄓㄜˋ", "count": 6, "day": 20800, "note": "簡體選字"},

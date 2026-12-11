@@ -1,0 +1,14 @@
+# End-to-end checks of #98 context memory with a pick beside a remembered spelling (one engine for all lines, so what is
+# picked carries over): 是 picked twice in 測試咖哩 at the start - 測是 is remembered between the start and 咖 and shown
+# there with 咖 kept beside it (findings #419); 裡 picked for 哩 after it: 咖 is kept by that pick only as any character
+# shown, and 咖 is no character of ㄍㄚ alone, so the pick reads it again - 嘎 (findings #423: kept with the spelling, it
+# was sent as ㄘㄜˋㄕˋㄍㄚㄌㄧˇ; through the bar: context_neighbour_bar_cases.txt). Then the right neighbour (findings #424/#425): 地 picked in 複雜的英數 turns 英 into 應, 英 picked back - 複雜地 is
+# remembered between 定 and 英; once more (地 only) and it is shown there with 英 kept beside it (without: 複雜地應數)
+#   make e2e E2E=cpp/tools/context_neighbour_cases.txt
+hk4g4e8 xu3{HOME}{RIGHT}{DOWN}1{ENTER} => 測是咖哩
+hk4g4e8 xu3{HOME}{RIGHT}{DOWN}1{ENTER} => 測是咖哩
+hk4g4e8 xu3{ENTER} => 測是咖哩
+hk4g4e8 xu3{HOME}{RIGHT}{RIGHT}{RIGHT}{DOWN}2{ENTER} => 測是嘎裡
+u,3s/6e.4gk42u/4zj4y862k7u/ gj4au4a83{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}2{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}4{ENTER} => 也能夠設定複雜地英數密碼
+u,3s/6e.4gk42u/4zj4y862k7u/ gj4au4a83{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}2{ENTER} => 也能夠設定複雜地英數密碼
+u,3s/6e.4gk42u/4zj4y862k7u/ gj4au4a83{ENTER} => 也能夠設定複雜地英數密碼

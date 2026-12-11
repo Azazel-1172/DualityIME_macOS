@@ -156,9 +156,10 @@ $(BUILD)/DualityIME.icns: $(BUILD)/make_icon icons/中英混打.svg
 
 $(BUILD)/obj/macos/apps/%.o: macos/apps/%.mm
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -Imacos/apps -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -Imacos/apps -Icpp/common -c $< -o $@
 
-$(SETTINGS_APP)/Contents/MacOS/DualityIMESettings: $(BUILD)/obj/macos/apps/settings.o
+# (自訂外觀: a GIF or APNG shrunk is read by the input method's own reader, anim_image - its files through the engine's)
+$(SETTINGS_APP)/Contents/MacOS/DualityIMESettings: $(BUILD)/obj/macos/apps/settings.o $(ANIM_OBJ) $(BUILD)/libsz_engine.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(ARCHFLAGS) $^ -o $@ -framework Cocoa -framework WebKit -framework ImageIO -framework UniformTypeIdentifiers
 

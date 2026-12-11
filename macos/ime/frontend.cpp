@@ -266,6 +266,13 @@ bool Frontend::test_key_down(const KeyEvent& k) {
     // turns input methods off in password fields itself)
     shift_alone_ = false;  // (any key between Shift's down and up: no tap)
     state_.can_undo = false;  // the caret may have moved on
+    paste_ready_ = false;
+    // ⌘V while typing (#107): the clipboard's text goes in at the caret, by the engine - an app pasting into the text
+    // being typed puts it anywhere or nowhere (Windows: Ctrl+V; macOS pastes with ⌘V)
+    if (paste_key(k)) {
+        paste_ready_ = true;
+        return true;
+    }
     // ⌘ shortcuts are the app's - but 簡體輸出's and 日文's keys, ⌘ + an F key here (parse_hotkey)
     if (k.command && !is_script_key(k) && !ja_key(k)) return false;
     // 簡體輸出's key (#32), in 中 and 英 modes - not on the Japanese side (簡體 does not apply to Japanese, and its reply
@@ -317,8 +324,35 @@ bool Frontend::ctrl_punct_key(const KeyEvent& k) {
     static const std::u32string CONTROL_KEYS = U"[]\\^_";
     if (!cfg_.ctrl_punct || !k.control || k.option || k.command || k.special != KeyEvent::None) return false;
     // (Windows also looks for another key held with it; macOS reports the modifiers only)
-    if (!k.ch || KEYS.find(k.ch) == std::u32string::npos) return false;
-    return !(CONTROL_KEYS.find(k.ch) != std::u32string::npos && client_.in_terminal());
+    char32_t ch = ctrl_mark_char(k);
+    if (!ch || KEYS.find(ch) == std::u32string::npos) return false;
+    return !(CONTROL_KEYS.find(ch) != std::u32string::npos && client_.in_terminal());
+}
+
+bool Frontend::paste_key(const KeyEvent& k) {
+    // ⌘V alone (not with Shift, Option or Control) while Chinese is being typed, the symbol keyboard and 快速填入
+    // closed: the engine puts the clipboard's text in (one line of up to 500 characters) or sends what is before the
+    // caret with it (more) - #107. Several lines in a terminal stay the terminal's: it pastes them itself (it warns
+    // first; a line break there is Enter). No text: the app's, as ever
+    if (!k.command || k.key != 'v' || k.shift || k.option || k.control || k.special != KeyEvent::None) return false;
+    if (en() || pure_ja() || state_.composition.empty() || state_.symbol_page >= 0 || state_.fill_open) return false;
+    // (Windows also looks for another key of a shortcut held, lone_chord; macOS reports the modifiers only)
+    if (!client_.clipboard_text(paste_text_) || paste_text_.empty()) return false;
+    bool lines = paste_text_.find_first_of(u"\r\n") != std::u16string::npos;
+    if (lines && (client_.in_terminal() || client_.embeds_terminal())) return false;
+    return true;
+}
+
+char32_t Frontend::ctrl_mark_char(const KeyEvent& k) const {
+    // #112 (Ctrl+1 went to the browser, no ！): Ctrl + 1 6 9 0 of the row of digits - not the number pad - without
+    // Shift type what Ctrl + Shift + them does (！……（）); any other key its own character
+    if (!k.shift && !k.numpad) {
+        if (k.key == '1') return U'!';
+        if (k.key == '6') return U'^';
+        if (k.key == '9') return U'(';
+        if (k.key == '0') return U')';
+    }
+    return k.ch;
 }
 
 bool Frontend::key_down(const KeyEvent& k) {
@@ -353,12 +387,20 @@ bool Frontend::key_down(const KeyEvent& k) {
         show_mode(which == "hira" ? u"あ" : which == "kata" ? u"ア" : u"自動");
         return true;
     }
+    if (paste_ready_) {  // ⌘V while typing (#107): the clipboard's text test_key_down just read
+        paste_ready_ = false;
+        Json req = Json::object();
+        req["op"] = Json("paste");
+        req["text"] = Json(utf8(paste_text_));
+        call(req);
+        return true;
+    }
     if (ctrl_punct_key(k)) {
         // (it sends a mark at the caret: 接續前文選字's context checked first, #37)
         if (state_.composition.empty()) check_context();
         Json req = Json::object();
         req["op"] = Json("ctrl_punct");
-        req["ch"] = Json(one(k.ch));
+        req["ch"] = Json(one(ctrl_mark_char(k)));
         call(req);
         return true;
     }

@@ -732,8 +732,11 @@ const LmScorer* LanguageModel::get(const std::string& tier) const {
     if (!t.tried) {
         t.tried = true;
         t.model = LmModel::load(dir_ + L"/" + files[k]);
+        // (a file made for another tier, or a version 2 file recording none, is not this tier's: as if missing, never
+        // run under another tier's parameters - engine/lm.py load_file / load; 2026-12-04)
+        if (t.model && t.model->file_tier() != (k == 1 ? "plus" : k == 2 ? "max" : "light")) t.model.reset();
         if (t.model) {
-            t.model->tier = k == 1 ? "plus" : k == 2 ? "max" : "light";
+            t.model->tier_ = k == 1 ? "plus" : k == 2 ? "max" : "light";
             t.scorer = std::make_unique<LmScorer>(*t.model, lexicon_);
         }
     }

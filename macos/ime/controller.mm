@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <deque>
 
 #include "app.h"
@@ -30,6 +31,12 @@ namespace {
 
 NSHashTable<DIMEInputController*>* g_controllers;  // the live ones (weak), told when the engine is ready
 dispatch_queue_t g_warm;                            // the engine's warm-up after each reply (one at a time)
+// #92 (upstream engine_client.cpp: the first key after the engine starts waits on its load, not to the app as a letter):
+// the engine as soon as it is loaded, before the main queue takes it; the load's end (loaded or failed); when a wait for
+// it last ran out (a stuck load: no long wait again for 10 s, as upstream's kStartRetryMs)
+std::atomic<EngineHost*> g_loaded_host{nullptr};
+dispatch_group_t g_loading;
+double g_wait_spent_at = -1e9;
 
 NSString* ns(const std::u16string& s) {
     return [NSString stringWithCharacters:reinterpret_cast<const unichar*>(s.data()) length:s.size()];
@@ -194,6 +201,8 @@ void open_helper(NSString* name, NSArray<NSString*>* args, bool fresh) {
     }];
 }
 
+bool vscode_like(NSString* bundle);
+
 // what the front end does in the field, through the controller's client
 struct Bridge : ImeClient {
     __weak DIMEInputController* owner = nil;
@@ -237,6 +246,12 @@ struct Bridge : ImeClient {
         return true;
     }
     bool in_terminal() override { return terminal_app([[owner currentClient] bundleIdentifier]); }
+    bool clipboard_text(std::u16string& out) override {  // ⌘V while typing (#107)
+        NSString* text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        out = text ? u16(text) : std::u16string();
+        return !out.empty();
+    }
+    bool embeds_terminal() override { return vscode_like([[owner currentClient] bundleIdentifier]); }
     void open_lookup() override {
         // what is selected in this field, from the field itself (InputMethodKit: no clipboard, no Accessibility);
         // nothing selected, or an app that does not tell: the window says so
@@ -491,6 +506,22 @@ bool guarded(const char* what, F f) {
     guarded("starting the engine", [&] { if (_fe) _fe->set_host(app().host.get()); });
 }
 
+// #92: a key while the engine still loads (the input method just started: after login, an update, a crash) waits for
+// the load - until 2.5 s after the key at most, as upstream's first key does (kStartWaitMs) - not to the app as a
+// letter. A wait that runs out: the load is stuck, keys go to the app again, and none waits for 10 s
+- (void)waitForEngine:(NSEvent*)event {
+    if (app().host || !g_loading) return;
+    double now = NSProcessInfo.processInfo.systemUptime;
+    if (now - g_wait_spent_at < 10) return;
+    double left = std::max(0.1, 2.5 - std::max(0.0, now - event.timestamp));
+    if (dispatch_group_wait(g_loading, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(left * NSEC_PER_SEC))) != 0) {
+        g_wait_spent_at = NSProcessInfo.processInfo.systemUptime;
+        dlog(@"the engine still loading after %.1f s: the key to the app", left);
+        return;
+    }
+    take_loaded_engine();
+}
+
 - (NSUInteger)recognizedEvents:(id)sender {
     return NSEventMaskKeyDown | NSEventMaskFlagsChanged;
 }
@@ -508,6 +539,7 @@ bool guarded(const char* what, F f) {
         return NO;  // (the modifier keys go on to the app)
     }
     if (event.type != NSEventTypeKeyDown) return NO;
+    [self waitForEngine:event];
     KeyEvent k = key_event(event);
     dlog(@"key code %d chars [%@] plain [%@] flags %lx -> key '%c' ch U+%04X shift %d ctrl %d opt %d (%@) english %d",
          event.keyCode, event.characters, event.charactersIgnoringModifiers, (unsigned long)event.modifierFlags,
@@ -765,22 +797,31 @@ void start_engine() {
                     app().ours_selected = now;
                 }];
     std::string data = a.data_dir, user = a.user_dir;
+    g_loading = dispatch_group_create();
+    dispatch_group_enter(g_loading);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::unique_ptr<EngineHost> host;
         guarded("loading the dictionary", [&] { host = std::make_unique<EngineHost>(data, user); });
         if (!host || !host->ok()) {
             NSLog(@"DualityIME: no dictionary in %s", data.c_str());
+            dispatch_group_leave(g_loading);
             return;
         }
-        EngineHost* ready = host.release();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            app().host.reset(ready);
-            for (DIMEInputController* c in g_controllers) [c engineReady];
-            // (make live: told when the keys can be typed)
-            if (const char* f = std::getenv("DUALITYIME_READY_FILE"))
-                if (FILE* out = std::fopen(f, "w")) std::fclose(out);
-        });
+        g_loaded_host = host.release();
+        dispatch_group_leave(g_loading);  // (a key waiting for it, waitForEngine, takes it now)
+        dispatch_async(dispatch_get_main_queue(), ^{ take_loaded_engine(); });
     });
+}
+
+// the engine loaded, to every input controller (on the main queue: once - a key waiting for it, or the load's own block)
+void take_loaded_engine() {
+    EngineHost* ready = g_loaded_host.exchange(nullptr);
+    if (!ready) return;
+    app().host.reset(ready);
+    for (DIMEInputController* c in g_controllers) [c engineReady];
+    // (make live: told when the keys can be typed)
+    if (const char* f = std::getenv("DUALITYIME_READY_FILE"))
+        if (FILE* out = std::fopen(f, "w")) std::fclose(out);
 }
 
 }  // namespace sz::mac

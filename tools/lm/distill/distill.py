@@ -2,6 +2,10 @@
 
     py distill.py <size> <name> --init <pt> [--data train_nbest_500k.jsonl] [--teacher zhtw17_500k]
                    [--epochs 2] [--lr 3e-4] [--tlam 1.0] [--kdw 0] [--groups 32] [--limit N] [--goldw 0] [--seed 0]
+                   [--bucket]
+
+--bucket (#39): batches of rows of like length, every shape padded to a few sizes (score_hyps pad), so torch's cache
+does not fill with blocks of every size (2026-11-14: the job spilled into system memory and crawled).
 
 How data/lm.bin of 3.2.2 was made (decisions.md 2026-11-09; the scripts of this folder, run from it, GPU
 steps on a GPU with 24 GB; WORK is tools/lm/common.WORK: train.u16, dev.u16, vocab.txt from tools/lm/prepare.py,
@@ -17,7 +21,9 @@ never into this folder):
                                               n-best of 500k training runs with the engine's scores (CPU)
   3. py teacher_train.py WORK/teacher_rerank/qwen3-1.7b-zhtw zhtw17_500k --data train_nbest_500k.jsonl
                                               the teacher's log10 P of every candidate (--reuse an earlier
-                                              teacher_<name>.json to skip texts already scored)
+                                              teacher_<name>.json to skip texts already scored; --prefix, #39:
+                                              each context once for its candidates - the same scores, about
+                                              40% less time on data with contexts)
   4. py distill.py XL xl_kd5 --init WORK/models/XL.pt --data train_nbest_500k.jsonl --teacher zhtw17_500k
                    --epochs 2 --kdw 5            the student; --kdw 5 keeps every character's probability near
                                               the starting model (KL), without it <unk> and rare characters
@@ -81,6 +87,17 @@ def arg(name, default, cast=str):
 
 
 NEXT = "--next" in sys.argv  # (#41: the next student's vocabulary, <en> at 2, contexts as text.to_units units)
+# (#48 gate 4, docs/superpowers/plans/2026-12-04-48-gate4-small-distill.md: the vocabulary of WORK/<name> (g3a, g3b);
+# contexts as the engine gives them - engine.composer.context_units, or with --boundary engine.lm_units.boundary_units
+# with its pause and end marks, encoded whole - the last line only, the last --ctx-max units; --kdw-ctx: the KL keeps
+# the context's positions and the one after the last character too; --strict-teacher: a candidate with no teacher
+# score stops the run)
+VOCAB_DATA = arg("--vocab-data", None)
+BOUNDARY = "--boundary" in sys.argv
+CTX_MAX = arg("--ctx-max", 0, int)
+KDW_CTX = "--kdw-ctx" in sys.argv
+STRICT_TEACHER = "--strict-teacher" in sys.argv
+FULL_LOGITS = bool(os.environ.get("TR_FULL_LOGITS"))  # (the control: the ranking scores from every logit, as before #39)
 
 
 def is_han(ch):
@@ -93,20 +110,60 @@ def forward(model, x):
     return out[0] if isinstance(out, tuple) else out
 
 
+def read_vocab(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().rstrip("\n").split("\n")
+
+
 class Data:
-    def __init__(self):
+    def __init__(self, next_mode=None, vocab_data=None, boundary=None, ctx_max=None, vocab_path=None, base_vocab_path=None):
+        """next_mode / vocab_data / boundary / ctx_max: as --next / --vocab-data / --boundary / --ctx-max (None: the flag);
+        vocab_path, base_vocab_path: the vocabulary files themselves (tests), else WORK's."""
         from engine.lexicon import Lexicon
         from evaluate import reading_of
         from evaluate_lm import best_readings
         from decode import candidates_by_syllable
+        from engine.lm_units import END_TOKEN, PAUSE_TOKEN
+        self.next_mode = NEXT if next_mode is None else next_mode
+        self.vocab_data = VOCAB_DATA if vocab_data is None else vocab_data
+        self.boundary = BOUNDARY if boundary is None else boundary
+        self.ctx_max = CTX_MAX if ctx_max is None else ctx_max
         lex = Lexicon()
         self.best = best_readings(lex)
         self.reading_of = reading_of
-        vocab_dir = os.path.join(WORK, "next") if NEXT else WORK
-        self.vocab = open(os.path.join(vocab_dir, "vocab.txt"), encoding="utf-8").read().rstrip("\n").split("\n")
+        if vocab_path is None:
+            vocab_dir = (os.path.join(WORK, self.vocab_data) if self.vocab_data else
+                         os.path.join(WORK, "next") if self.next_mode else WORK)
+            vocab_path = os.path.join(vocab_dir, "vocab.txt")
+        self.vocab = read_vocab(vocab_path)
+        marks = self.vocab[-2:] == [PAUSE_TOKEN, END_TOKEN]
+        if self.boundary:  # (the marks last, the rest the next student's vocabulary: g3b's, gate 2)
+            base = read_vocab(base_vocab_path or os.path.join(WORK, "next", "vocab.txt"))
+            if not marks or self.vocab[:-2] != base:
+                raise SystemExit(f"--boundary: {vocab_path} is not the next vocabulary with {PAUSE_TOKEN} {END_TOKEN} last")
+            self.n_text = len(self.vocab) - 2
+        elif marks:
+            raise SystemExit(f"{vocab_path} ends with the boundary marks: give --boundary (or another --vocab-data)")
         self.ids = {ch: i for i, ch in enumerate(self.vocab)}
         self.cands = candidates_by_syllable(lex, self.vocab)
         self.index = {s: {int(i): k for k, i in enumerate(a)} for s, a in self.cands.items()}
+
+    def context_ids(self, c):
+        """#48 gate 4: a context as the engine gives it to the model (composer._boundary_context, _run_context): its last
+        line, encoded whole - with the marks for a vocabulary that has them - then the last ctx_max units (a mark first
+        stays)."""
+        from engine import lm as language_model
+        c = c.rsplit("\n", 1)[-1]
+        if self.boundary:
+            from engine.lm_units import END_MARK, PAUSE_MARK, boundary_units
+            special = {language_model.EN_MARK: 2, PAUSE_MARK: self.n_text, END_MARK: self.n_text + 1}
+            units = boundary_units(c, right_han=True)
+        else:
+            from engine.composer import context_units
+            special = {language_model.EN_MARK: 2}
+            units = list(context_units(c))
+        ids = [special[u] if u in special else self.ids.get(u, 0) for u in units]
+        return ids[-self.ctx_max:] if self.ctx_max else ids
 
     def row(self, r, teacher=None):
         rd = self.reading_of(r["text"], self.best)
@@ -114,7 +171,9 @@ class Data:
             return None
         n = len(rd)
         c = "" if os.environ.get("TR_NOCTX") else r.get("ctx", "")  # (TR_NOCTX: the control without contexts)
-        if NEXT:  # (the context as written -> units: Chinese characters and <en>, #41)
+        if self.vocab_data or self.boundary or self.ctx_max:  # (#48 gate 4: the engine's way)
+            ctx_ids = self.context_ids(c)
+        elif self.next_mode:  # (the context as written -> units: Chinese characters and <en>, #41)
             from text import EN, to_units
             ctx_ids = [2 if u == EN else self.ids.get(u, 0) for u in to_units(c)]
         else:  # (today's model reads the Chinese characters alone: a context as written loses the rest)
@@ -123,11 +182,13 @@ class Data:
             n_ctx = int(os.environ["TR_CTXLEN"])
             ctx_ids = ctx_ids[max(0, len(ctx_ids) - n_ctx):]  # (0: none; [-0:] would keep them all)
         hyps, eng, tgt, tch, full = [], [], [], [], []
+        missing = 0
         for t, e, _ in r["hyps"]:
             eng.append(e)
             # (a row's teacher score is the one after its own context, kept for the control without contexts too)
             full_c = r.get("ctx", "")
             tch.append(teacher.get(full_c + "\t" + t if full_c else t) if teacher else None)
+            missing += bool(teacher) and tch[-1] is None
             full.append(t)
             if len(t) != n:  # (the engine alone, as shipped)
                 hyps.append(None)
@@ -138,10 +199,67 @@ class Data:
             hyps.append(np.array(ids, dtype=np.int32))
             tgt.append(np.array(pos, dtype=np.int32))
         return {"text": r["text"], "base": r["base"], "syl": rd, "hyps": hyps, "full": full, "eng": eng,
-                "tgt": tgt, "teacher": tch, "ctx": np.array(ctx_ids, dtype=np.int32)}
+                "tgt": tgt, "teacher": tch, "ctx": np.array(ctx_ids, dtype=np.int32), "missing": missing}
 
 
-def score_hyps(model, rows, data, device):
+def kl_protect(model, ref, rows, ids, device, bucket, with_ctx):
+    """--kdw: KL(start || student) over the whole vocabulary, so what the ranking never sees (<unk> too) keeps the
+    starting model's scores. Without with_ctx, on the sentence as written alone (as before). With it (#48 gate 4,
+    --kdw-ctx), on <s> + context + sentence: the positions predicting the context, the sentence, and the one after its
+    last character (the tail: #70's end of a short word), each part averaged over the batch's positions, weighted
+    1 sentence + 0.5 context + 0.25 tail, an empty part nothing (consult reviews/48-gate4-design-neon-codex: Neon 2.2 -
+    the sentence keeps the weight it had)."""
+    texts = [np.array([ids.get(ch, 0) for ch in row["text"]], dtype=np.int64) for row in rows]
+    ctxs = [np.asarray(row["ctx"], dtype=np.int64) if with_ctx else np.zeros(0, dtype=np.int64) for row in rows]
+    lens = [len(c) + len(t) + (1 if with_ctx else 0) for c, t in zip(ctxs, texts)]
+    T = up(max(lens), 16 if bucket else 1)  # (#39: a few shapes; the padding is after)
+    xt = torch.full((len(rows), T), BOS, dtype=torch.long)
+    m_text = torch.zeros((len(rows), T), dtype=torch.bool)
+    m_ctx = torch.zeros((len(rows), T), dtype=torch.bool)
+    m_tail = torch.zeros((len(rows), T), dtype=torch.bool)
+    for b, (c, t) in enumerate(zip(ctxs, texts)):
+        seq = np.concatenate([c, t])
+        if with_ctx:  # (<s> + context + sentence; position i predicts seq[i])
+            xt[b, 1:1 + len(seq)] = torch.from_numpy(seq)
+            m_ctx[b, :len(c)] = True
+            m_text[b, len(c):len(seq)] = True
+            m_tail[b, len(seq)] = True
+        else:  # (as before: <s> + the sentence but its last character)
+            xt[b, 1:len(t)] = torch.from_numpy(t[:-1])
+            m_text[b, :len(t)] = True
+    xt = xt.to(device)
+    with torch.autocast(device if device != "cpu" else "cpu", dtype=torch.bfloat16, enabled=device != "cpu"):
+        lt = forward(model, xt)
+        with torch.no_grad():
+            lo = forward(ref, xt)
+    p_ref = torch.log_softmax(lo.float(), -1)
+    p_new = torch.log_softmax(lt.float(), -1)
+    kl = (p_ref.exp() * (p_ref - p_new)).sum(-1)
+    m_text, m_ctx, m_tail = m_text.to(device), m_ctx.to(device), m_tail.to(device)
+    out = kl[m_text].mean()
+    if not with_ctx:
+        return out
+    if m_ctx.any():
+        out = out + 0.5 * kl[m_ctx].mean()
+    return out + 0.25 * kl[m_tail].mean()
+
+
+def up(n, m):
+    """n rounded up to a multiple of m."""
+    return -(-n // m) * m
+
+
+def row_length(row):
+    """What sets a batch's shape (--bucket, #39): the context and the longest candidate, then the hypotheses."""
+    return (len(row["ctx"]) + max(len(h) for h in row["hyps"] if h is not None),
+            sum(h is not None for h in row["hyps"]))
+
+
+def score_hyps(model, rows, data, device, pad=False):
+    """pad (--bucket, #39): every dimension rounded up - the text to 16, the candidates and the characters to 8, the
+    hypotheses to 64 (rows of padding only) - so the batches come in a few shapes and torch's cache stops filling with
+    blocks of every size. The padding is after each text (the GRU reads left to right) or masked: the scores are the
+    same."""
     seqs = [(ri, hi) for ri, row in enumerate(rows) for hi, ids in enumerate(row["hyps"]) if ids is not None]
     out = [[None] * len(r["hyps"]) for r in rows]
     if not seqs:
@@ -150,7 +268,11 @@ def score_hyps(model, rows, data, device):
     C = max(len(rows[ri]["ctx"]) for ri, _ in seqs)  # (the longest context: <s> + ctx + candidate)
     K = max((len(data.cands[s]) for ri, _ in seqs for s in rows[ri]["syl"] if s in data.cands), default=1)
     B = len(seqs)
-    x = torch.full((B, C + L), BOS, dtype=torch.long)
+    T = C + L
+    if pad:  # (T after L is padded, so it is a multiple of 16 too - findings #247)
+        L, K, B = up(L, 8), up(K, 8), up(B, 64)
+        T = up(C + L, 16)
+    x = torch.full((B, T), BOS, dtype=torch.long)
     at = torch.zeros((B, L), dtype=torch.long)  # (the position whose output scores each character: after its context)
     cand = torch.full((B, L, K), -1, dtype=torch.long)
     tgt = torch.full((B, L), -1, dtype=torch.long)
@@ -173,10 +295,17 @@ def score_hyps(model, rows, data, device):
         cand[b, :n] = mats[ri]
         tgt[b, :n] = torch.from_numpy(row["tgt"][hi].astype(np.int64))
     x, at, cand, tgt = x.to(device), at.to(device), cand.to(device), tgt.to(device)
-    logits = forward(model, x)                               # [B, C + L, V]
-    logits = logits.gather(1, at.clamp(max=C + L - 1)[..., None].expand(-1, -1, logits.size(-1)))  # [B, L, V]
     valid = cand >= 0
-    g = logits.float().gather(2, cand.clamp(min=0))          # [B, L, K]
+    if FULL_LOGITS:  # (the way before #39: every character's logit at every position, then a few kept)
+        logits = forward(model, x)                           # [B, T, V]
+        logits = logits.gather(1, at.clamp(max=T - 1)[..., None].expand(-1, -1, logits.size(-1)))  # [B, L, V]
+        g = logits.float().gather(2, cand.clamp(min=0))      # [B, L, K]
+    else:  # (#39: the output layer at the candidates' positions, for the characters among this batch's candidates)
+        h = model.features(x)                                # [B, T, e]
+        h = h.gather(1, at.clamp(max=T - 1)[..., None].expand(-1, -1, h.size(-1)))  # [B, L, e]
+        chars, where = torch.unique(cand.clamp(min=0), return_inverse=True)        # [U], [B, L, K]
+        logits = h @ model.emb.weight[chars].T + model.bias[chars]                  # [B, L, U]
+        g = logits.float().gather(2, where)                  # [B, L, K]
     g = g.masked_fill(~valid, -1e9)
     logp = g - torch.logsumexp(g, -1, keepdim=True)
     picked = logp.gather(2, tgt.clamp(min=0)[..., None])[..., 0]
@@ -243,6 +372,7 @@ def main():
     arch = arg("--arch", "gru")       # (#41: gru = train.CharLM of SIZES[size]; tf / ga = tools/lm/next/models.py)
     tier = arg("--tier", "light")
     eval_only = "--eval-only" in sys.argv  # (the start's evaluation alone, at --w: a model's numbers, nothing trained)
+    bucket = "--bucket" in sys.argv  # (#39: rows of like length together, shapes padded to a few sizes)
     w0 = arg("--w", 0.5, float)
     try:  # (overrides for a run already queued: distill/overrides.json {"distill": {"x50_d500k": {"epochs": 1}}})
         with open(os.path.join(DIST, "overrides.json"), encoding="utf-8") as f:
@@ -257,9 +387,11 @@ def main():
     t0 = time.time()
     teacher = {} if eval_only else json.load(open(os.path.join(DIST, f"teacher_{tname}.json"), encoding="utf-8"))
     train = []
+    missing = 0
     with open(os.path.join(DIST, dfile), encoding="utf-8") as f:
         for k, line in enumerate([] if eval_only else f, 1):
             row = data.row(json.loads(line), teacher)
+            missing += row["missing"] if row else 0
             if row and sum(h is not None for h in row["hyps"]) >= 2:
                 train.append(row)
             if limit and len(train) >= limit:
@@ -267,6 +399,10 @@ def main():
             if k % 200000 == 0:  # (gpu_run.py watches the log grow: millions of rows take minutes)
                 print(f"  read {k} rows, {len(train)} kept", flush=True)
     del teacher
+    if missing:
+        print(f"candidates with no teacher score: {missing}", flush=True)
+        if STRICT_TEACHER:
+            raise SystemExit("--strict-teacher: every candidate needs its teacher score (score the missing ones first)")
     import teacher_rerank as tr
     ev = {}
     for s in tr.SETS:
@@ -312,10 +448,17 @@ def main():
     step, t0 = 0, time.time()
     for ep in range(epochs):
         random.shuffle(train)
-        for i in range(0, len(train), groups):
-            chunk = train[i:i + groups]
+        chunks = [train[i:i + groups] for i in range(0, len(train), groups)]
+        if bucket:  # (#39: within windows of 50 batches, rows sorted by length; the batches then in random order)
+            win = groups * 50
+            chunks = []
+            for i in range(0, len(train), win):
+                part = sorted(train[i:i + win], key=row_length)
+                chunks += [part[j:j + groups] for j in range(0, len(part), groups)]
+            random.shuffle(chunks)
+        for chunk in chunks:
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                sc = score_hyps(model, chunk, data, device)
+                sc = score_hyps(model, chunk, data, device, pad=bucket)
             w = wlog.exp()
             loss, used = 0.0, 0
             for row, s in zip(chunk, sc):
@@ -346,7 +489,7 @@ def main():
             if lmw > 0:  # (the sentence as written, next character over the whole vocabulary: keeps every
                 # character's score tied to text, <unk> too, which the ranking alone leaves free)
                 texts = [np.array([data.ids.get(ch, 0) for ch in row["text"]], dtype=np.int64) for row in chunk]
-                T = max(len(t) for t in texts)
+                T = up(max(len(t) for t in texts), 16 if bucket else 1)  # (#39: a few shapes; the padding is after)
                 xt = torch.full((len(texts), T), BOS, dtype=torch.long)
                 yt = torch.full((len(texts), T), -100, dtype=torch.long)
                 for b, t in enumerate(texts):
@@ -361,7 +504,7 @@ def main():
                 # starting model's; the ranking otherwise uses <unk> as a knob, 很好用 -> 很好醟, and a
                 # calibration afterwards undoes what it learnt)
                 texts = [np.array([data.ids.get(ch, 0) for ch in row["text"]], dtype=np.int64) for row in chunk]
-                T = max(len(t) for t in texts)
+                T = up(max(len(t) for t in texts), 16 if bucket else 1)  # (#39: a few shapes; the padding is after)
                 xt = torch.full((len(texts), T), BOS, dtype=torch.long)
                 mask = torch.zeros((len(texts), T), dtype=torch.bool)
                 for b, t in enumerate(texts):
@@ -375,24 +518,8 @@ def main():
                 u_new = torch.log_softmax(lt.float(), -1)[..., 0]
                 u_ref = torch.log_softmax(lo.float(), -1)[..., 0]
                 loss = loss + unkw * ((u_new - u_ref)[mask] ** 2).mean()
-            if kdw > 0:  # (stay near the starting model: KL(start || student) over the whole vocabulary on the
-                # sentence as written, so characters the ranking never sees, <unk> too, keep their scores)
-                texts = [np.array([data.ids.get(ch, 0) for ch in row["text"]], dtype=np.int64) for row in chunk]
-                T = max(len(t) for t in texts)
-                xt = torch.full((len(texts), T), BOS, dtype=torch.long)
-                mask = torch.zeros((len(texts), T), dtype=torch.bool)
-                for b, t in enumerate(texts):
-                    xt[b, 1:len(t)] = torch.from_numpy(t[:-1])
-                    mask[b, :len(t)] = True
-                xt, mask = xt.to(device), mask.to(device)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    lt = forward(model, xt)
-                    with torch.no_grad():
-                        lo = forward(ref, xt)
-                p_ref = torch.log_softmax(lo.float(), -1)
-                p_new = torch.log_softmax(lt.float(), -1)
-                kl = (p_ref.exp() * (p_ref - p_new)).sum(-1)
-                loss = loss + kdw * kl[mask].mean()
+            if kdw > 0:  # (stay near the starting model: kl_protect)
+                loss = loss + kdw * kl_protect(model, ref, chunk, data.ids, device, bucket, KDW_CTX)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -413,9 +540,12 @@ def main():
         torch.save(model.state_dict(), os.path.join(DIST, f"{name}_ep{ep + 1}.pt"))  # (each epoch kept: the best is picked)
         shape = ({"size": size, "emb": emb, "hidden": hidden, "layers": layers} if arch == "gru" else
                  dict(model.cfg, tier=tier))
-        json.dump(dict(shape, vocab=len(data.vocab), next=NEXT, w=math.exp(wlog.item()), teacher=tname, tlam=tlam,
-                       init=init, data=dfile, epochs=ep + 1),
-                  open(os.path.join(DIST, f"{name}.json"), "w", encoding="utf-8"))
+        cfg = dict(shape, vocab=len(data.vocab), next=NEXT, w=math.exp(wlog.item()), teacher=tname, tlam=tlam,
+                   init=init, data=dfile, epochs=ep + 1)
+        if VOCAB_DATA or BOUNDARY or CTX_MAX or KDW_CTX:  # (#48 gate 4: how it was trained, for the conversion)
+            cfg.update(vocab_data=VOCAB_DATA, boundary=BOUNDARY, ctx_max=CTX_MAX, kdw_ctx=KDW_CTX)
+        json.dump(cfg, open(os.path.join(DIST, f"{name}.json"), "w", encoding="utf-8"))
+        json.dump(cfg, open(os.path.join(DIST, f"{name}_ep{ep + 1}.json"), "w", encoding="utf-8"))  # (its .pt's, #48)
     print("saved", round(time.time() - t0), "s", flush=True)
 
 

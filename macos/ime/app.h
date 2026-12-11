@@ -20,5 +20,6 @@ struct App {
 App& app();
 // loads the engine on another thread; every input controller gets it when it is ready
 void start_engine();
+void take_loaded_engine();  // (on the main queue: the engine just loaded, to every input controller)
 
 }  // namespace sz::mac

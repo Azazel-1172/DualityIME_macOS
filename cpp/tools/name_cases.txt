@@ -3,10 +3,12 @@
 #   make e2e E2E=cpp/tools/name_cases.txt
 # one character picked, the family name right as it comes (蔣冠廷, 霆 picked): the second time 冠霆 is a word,
 # and with it the family name just sent would read 獎 from then on (it had to be picked twice as well, after
-# the name seemed learned). The name is learned as it was sent: by itself the third time
+# the name seemed learned). Since #98 E3 (the user 2026-11-30) 冠霆 picked twice in one place - after 蔣, at the end
+# - is shown there with 蔣 kept beside it (findings #419: it turned 獎冠霆), by itself the third time and after 我找;
+# another place (說好 after it) stays 冠廷 until it is picked in three places
 ru;3ej04wu/6{ENTER} => 蔣冠廷
 ru;3ej04wu/6{HOME}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER} => 蔣冠霆
 ru;3ej04wu/6{HOME}{RIGHT}{RIGHT}{DOWN}{ENTER}{ENTER} => 蔣冠霆
 ru;3ej04wu/6{ENTER} => 蔣冠霆
 ji35l3ru;3ej04wu/6{ENTER} => 我找蔣冠霆
-ru;3ej04wu/6gji cl3{ENTER} => 蔣冠霆說好
+ru;3ej04wu/6gji cl3{ENTER} => 蔣冠廷說好

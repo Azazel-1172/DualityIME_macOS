@@ -82,11 +82,15 @@ class TinyTransformer(nn.Module):
         self.norm = RMSNorm(d)
         self.bias = nn.Parameter(torch.zeros(vocab))
 
-    def forward(self, ids):
+    def features(self, ids):
+        """What the output layer reads: logits = features @ emb.weight.T + bias (distill.py scores a few characters)."""
         x = self.emb(ids)
         for b in self.blocks:
             x = b(x)
-        return self.norm(x) @ self.emb.weight.T + self.bias
+        return self.norm(x)
+
+    def forward(self, ids):
+        return self.features(ids) @ self.emb.weight.T + self.bias
 
 
 class GruAttn(nn.Module):
@@ -99,10 +103,14 @@ class GruAttn(nn.Module):
         self.proj = nn.Linear(hidden, emb)
         self.bias = nn.Parameter(torch.zeros(vocab))
 
-    def forward(self, ids):
+    def features(self, ids):
+        """What the output layer reads (TinyTransformer.features)."""
         y, _ = self.rnn(self.emb(ids))
         y = y + self.att(self.n1(y))
-        return self.proj(self.n2(y)) @ self.emb.weight.T + self.bias
+        return self.proj(self.n2(y))
+
+    def forward(self, ids):
+        return self.features(ids) @ self.emb.weight.T + self.bias
 
 
 def build(arch, tier, vocab):

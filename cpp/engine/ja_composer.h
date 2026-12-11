@@ -21,6 +21,9 @@ struct JaSegment {
 };
 
 ustr ja_to_katakana(const ustr& s);
+// #112: Japanese text with its marks in the width chosen - 、。？！ as , . ? ! while 標點跟著前面的字 is on with
+// 日文後面的標點 half (engine/ja_composer.py half_marks)
+ustr ja_half_marks(const ustr& text, const Config& config);
 
 // plan 5b (engine/ja_composer.py NBEST_K, NBEST_N, LM_CONTEXT): the partial paths a node keeps, the sentences the model
 // rescores, the units of Japanese sent before that it reads

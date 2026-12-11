@@ -1,0 +1,14 @@
+# e2e-args: -Config cpp/tools/punct_follow_en_full_config.json
+# 標點跟著前面的字 (#112) the other way round: after Chinese half width, after English or digits full. A mark joined to English
+# on both sides is half whatever is set, also when the word after it was typed with its space (youtube.com + space went out
+# youtube。com); a space after the mark: not joined, the English side's full width. One engine for all lines.
+#   make e2e E2E=cpp/tools/punct_follow_en_full_cases.txt
+youtube.com {ENTER} => youtube.com 
+abc@example.com {ENTER} => abc@example.com 
+hello.world {ENTER} => hello.world 
+youtube.com{ENTER} => youtube.com
+done. {ENTER} => done。 
+hello?{ENTER} => hello？
+su3,cl3{ENTER} => 你,好
+youtube .com {ENTER} => youtube 。com 
+hello ,world {ENTER} => hello ，world 

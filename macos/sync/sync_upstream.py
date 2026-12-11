@@ -118,6 +118,8 @@ RULES = [
     ("tests/test_config_defaults.py", DROP, "reads the Windows settings app's defaults (macOS: macos/tests/"
                                             "test_helpers.py checks macos/apps/userdata.h's)"),
     ("tests/test_findings.py", DROP, "tests tools/findings.py"),
+    ("tests/test_guard_auto_ask.py", DROP, "tests upstream's own Claude Code hook (.claude/hooks/guard_bash.py: this "
+                                           "repository has its own .claude)"),
     ("tests/*.py", CONVERT, "engine tests"),
     ("tests/**", TAKE, "test data"),
     # tools: the cross-platform Python ones

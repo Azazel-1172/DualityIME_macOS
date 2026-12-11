@@ -67,13 +67,13 @@ public:
     std::vector<ustr> nasal_swaps(const ustr& reading) const;
     double score(const ustr& reading) const;
     // the syllables of the user's own words (個人詞庫) are syllables too (see engine/zhuyin.py):
-    // its reading keys; what the dictionary has keeps its score, what is no zhuyin syllable is
-    // left out, a word taken out takes its syllables along
+    // its reading keys; what the dictionary has keeps its score unless below CUSTOM_SYLLABLE (raised to it:
+    // 噘 ㄐㄩㄝ -6.66 -> -5.0, #103 findings #290), what is no zhuyin syllable is left out, a word taken out
+    // takes its syllables along
     void set_custom(const std::vector<ustr>& reading_keys);
-    // the syllable is one only 個人詞庫 has, none of the dictionary
-    bool custom_only(const ustr& reading) const {
-        return in_words_.count(reading) || (toned_.count(reading) && !dictionary_toned_.count(reading));
-    }
+    // the syllable is one 個人詞庫 makes: none of the dictionary, or one it scores below CUSTOM_SYLLABLE that a
+    // word of one character raised (噘 ㄐㄩㄝ added: 注音自動校正 made 噘點 缺點 - findings #288)
+    bool custom_only(const ustr& reading) const { return in_words_.count(reading) || lifted_.count(reading); }
     // a syllable only a longer word of 個人詞庫 has (the ㄅㄞ˙ of 掰掰, the ㄅㄧㄤˇ of 電餅) is one inside
     // that word only: the tokenizer asks, nothing else knows it (not parse_syllable, so neither
     // 注音自動校正 nor the replacement bar: 197 stays a number). See engine/zhuyin.py
@@ -103,6 +103,7 @@ private:
     std::unordered_map<ustr, double> dictionary_toned_;  // toned_ and prefixes_ of the dictionary alone
     std::unordered_set<ustr> dictionary_prefixes_;
     bool custom_ = false;  // toned_ has syllables of 個人詞庫 in it
+    std::unordered_set<ustr> lifted_;  // the syllables of one character 個人詞庫 raised to CUSTOM_SYLLABLE (set_custom)
     // syllable -> (the word's syllables, index); the same by each part of such a syllable
     std::unordered_map<ustr, std::vector<InWord>> in_words_, in_word_parts_;
 };

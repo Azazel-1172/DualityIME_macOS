@@ -391,6 +391,7 @@ table.list.fill-table td { padding: 6px 4px; vertical-align: middle; }
 .sk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
 .sk-bar input { width: 7em; }
 .sk-board { padding: 12px; border: 1px solid var(--card-line); border-radius: 10px; background: var(--bg); overflow-x: auto; }
+.sk-inner { width: max-content; }  /* (#90: the keyboard at its own width, scaled by fitBoard to fit the board) */
 .sk-row { display: flex; gap: 6px; margin-bottom: 6px; }
 .sk-key { position: relative; flex: none; width: 46px; height: 46px; border: 1px solid var(--control-line); border-radius: 7px; background: var(--card); color: var(--text); display: flex; align-items: center; justify-content: center; font-size: 20px; cursor: grab; user-select: none; }
 .sk-key i { position: absolute; top: 2px; left: 5px; font-size: 10px; font-style: normal; color: var(--sub); }

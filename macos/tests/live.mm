@@ -379,6 +379,25 @@ struct EventKeys : Keyboard {
         post(NSEventTypeKeyUp, code, false, flags);
     }
     void wait(double seconds) override { run_for(seconds); }
+    // {PASTE:...} (#107): the clipboard's own text, put back when the file is done (restore_clipboard)
+    bool clip_saved = false;
+    NSString* clip_had = nil;
+    bool set_clipboard(const std::string& t) override {
+        NSPasteboard* p = NSPasteboard.generalPasteboard;
+        if (!clip_saved) {
+            clip_saved = true;
+            clip_had = [p stringForType:NSPasteboardTypeString];
+        }
+        [p clearContents];
+        return [p setString:[NSString stringWithUTF8String:t.c_str()] forType:NSPasteboardTypeString];
+    }
+    void restore_clipboard() {
+        if (!clip_saved) return;
+        clip_saved = false;
+        NSPasteboard* p = NSPasteboard.generalPasteboard;
+        [p clearContents];
+        if (clip_had) [p setString:clip_had forType:NSPasteboardTypeString];
+    }
 };
 
 // the test window's own keys, with no input method: what make e2e's pretend field makes of them
@@ -475,6 +494,7 @@ int field(const std::string& path, const std::string& results, NSString* ours, N
         typist.special(KeyEvent::Escape);
         std::fflush(stdout);
     }
+    keys.restore_clipboard();
     empty_field(view);
     if (!plain) {
         select_source(rest);
@@ -619,14 +639,19 @@ Counts run_file(Run& run, const std::string& path) {
     std::vector<std::string> env = environment();
     env.push_back("DUALITYIME_USER_DIR=" + user);
     env.push_back("DUALITYIME_READY_FILE=" + ready);
-    pid_t ime = spawn({run.app + "/Contents/MacOS/DualityIME"}, env, log);
+    // (-SlowStart, #92: the input method at background priority, typed into while it still loads - keyscript.h)
+    double slow = slow_start_of(script);
+    std::vector<std::string> argv = {run.app + "/Contents/MacOS/DualityIME"};
+    if (slow > 0) argv.insert(argv.begin(), {"/usr/sbin/taskpolicy", "-c", "background"});
+    pid_t ime = spawn(argv, env, log);
     if (ime < 0) {
         std::printf("stopped: could not start %s\n", run.app.c_str());
         return done(1);
     }
     struct stat st;
     int status = 0;
-    for (double end = now() + 60; stat(ready.c_str(), &st) != 0; usleep(50000)) {
+    if (slow > 0) usleep(100000);
+    for (double end = now() + 60; slow <= 0 && stat(ready.c_str(), &st) != 0; usleep(50000)) {
         if (waitpid(ime, &status, WNOHANG) == ime) {
             std::printf("stopped: the input method quit as it started\n%s", tail(log).c_str());
             return done(1);

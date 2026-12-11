@@ -27,3 +27,10 @@ ji3{^.}{LEFT}{DOWN}2{ENTER} => 我！
 # marks of its row (before, 你？好: its row began with the full-width ones)
 `x{LEFT}{DOWN}2{ENTER}{ENTER} => ！
 su3?cl3{LEFT}{LEFT}{DOWN}2{ENTER}{ENTER} => 你!好
+# #96: the caret at the end right after a mark, ↓ lists that mark's row (the user's 「注音」: 「 stays in the text
+# being typed since #97, so the pair swaps together); half width too; the last of two marks; spaces after the mark
+# looked past, the caret staying at the end (Backspace then takes the space, not the mark)
+{^[}5j4up {^]}{DOWN}2{ENTER} => 『注音』
+su3cl3?{DOWN}2{ENTER}{ENTER} => 你好!
+ji3{^.}{^;}{DOWN}2{ENTER}{ENTER} => 我。：
+ji3{^.} {DOWN}2{BACK}{ENTER} => 我！

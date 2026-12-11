@@ -30,7 +30,10 @@ public:
     virtual ~LmModel() = default;
     // the model in the file (version 1 or 2), or nullptr (no file, another format, wrong sizes, cut short)
     static std::unique_ptr<LmModel> load(const std::wstring& path);
-    std::string tier = "light";  // the tier it was read for (LanguageModel::get; composer.cpp REFINE, #58)
+    // the tier it was read for (composer.cpp REFINE, #58), set only by LanguageModel::get after it checked the tier the
+    // file records: nothing else can give a model another tier (the user 2026-12-04 「兩個都做」; engine/composer.py
+    // _model_tier checks the same at run time)
+    const std::string& tier() const { return tier_; }
 
     virtual LmState start() const = 0;                          // after <s> (id 1)
     virtual LmState step(const LmState& state, int c) const = 0;  // after character id c
@@ -58,7 +61,14 @@ public:
     virtual double lm_weight() const { return -1.0; }
     virtual const std::unordered_map<ustr, int64_t>* order_thresholds() const { return nullptr; }
     virtual int context_max() const { return 0; }  // the context it was made for (0: no limit; #41)
+    // the tier the file was made for: a version 1 model is light's; a version 3 file records plus or max, a version 2
+    // file none ("") - LanguageModel::get refuses a file of another tier (engine/lm.py load_file; 2026-12-04)
+    virtual std::string file_tier() const { return "light"; }
     virtual size_t state_bytes() const = 0;        // about what one state keeps in memory (LmScorer's budget)
+
+private:
+    friend class LanguageModel;
+    std::string tier_ = "light";
 };
 
 // Version 1: a GRU over characters (engine/lm.py CharLM)
@@ -122,6 +132,7 @@ public:
     bool avx2() const override { return avx2_; }
     bool knows_english() const override { return true; }
     double lm_weight() const override { return weight_; }
+    std::string file_tier() const override { return file_tier_; }
     const std::unordered_map<ustr, int64_t>* order_thresholds() const override { return &thresholds_; }
     int context_max() const override { return context_max_; }
     size_t state_bytes() const override;
@@ -165,6 +176,7 @@ private:
     int64_t inv_sqrt_q16_ = 0;
     int context_max_ = 0;
     double weight_ = 0.6;
+    std::string file_tier_;  // (version 3's tier; "" for version 2)
     bool avx2_ = false;
     std::unordered_map<char32_t, int> ids_;
     std::unordered_map<ustr, int64_t> thresholds_;

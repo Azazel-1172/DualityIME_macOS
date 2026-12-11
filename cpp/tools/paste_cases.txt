@@ -1,0 +1,9 @@
+# #107 Ctrl+V while typing Chinese (the user 2026-11-29: 「游標位置在哪就插在哪」): the clipboard's text at the caret, one
+# cell a character, sent with the rest; several lines: what is before the caret goes out with them, what is after
+# stays. {PASTE:text} puts the text in the clipboard, then Ctrl+V (\n in it: a line break); the test puts the
+# clipboard's own text back at its end.
+1u3bj6gji ""{PASTE:我想打這樣}{ENTER} => 比如說"我想打這樣"
+su3cl3{LEFT}{PASTE:我想打這樣}{ENTER} => 你我想打這樣好
+su3{PASTE:abc}{BACK}{ENTER} => 你ab
+su3cl3{LEFT}{PASTE:a\nb}{ENTER} => 你a{NL}b好
+su3cl3{PASTE:a\nb}{ENTER} => 你好a{NL}b

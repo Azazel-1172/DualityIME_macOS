@@ -1,0 +1,7 @@
+# e2e-args: -User cpp/tools/learned_split_off_user.json -Config cpp/tools/learned_split_off_config.json
+# End-to-end checks of #99 E'' with 長句選字加強 off (learned_split_off_user.json: 再做 4 and 在做 1, 事了 2 and 是了 1 - two
+# readings learned two ways - 在做事 3, 見 picked 60 times): a learned word written as the run without the memory writes
+# those syllables keeps its bonus only starting on one of that run's word boundaries - 在做事 starts inside 現在 of
+# 現在｜做事｜了, so it gets none and 現在 stays (findings #418, #422: kept, it split 現在 and wrote 見在做事了)
+#   make e2e E2E=cpp/tools/learned_split_off_cases.txt
+vu04y94yji4g4xk7{ENTER} => 現在做事了

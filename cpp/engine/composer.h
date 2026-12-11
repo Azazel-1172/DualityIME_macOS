@@ -81,7 +81,11 @@ inline constexpr std::pair<int, int> BAR{-1, 0};
 // ...the syllable picked from the bar itself (#57): as BAR, but it gives way to a word the syllables after it make with
 // it (Composer::overrides_shown)
 inline constexpr std::pair<int, int> SOFT{-2, 0};
-inline bool by_bar(std::pair<int, int> by) { return by == BAR || by == SOFT; }
+// ...a character of 個人詞庫's Chinese + 注音文 word read at once (#104): as BAR, gone once the word is no longer read there
+inline constexpr std::pair<int, int> CUSTOM{-3, 0};
+// ...a spelling learned with its neighbours shown between them (#98, Composer::pin_contexts): made again every refresh
+inline constexpr std::pair<int, int> CONTEXT{-4, 0};
+inline bool by_bar(std::pair<int, int> by) { return by == BAR || by == SOFT || by == CUSTOM || by == CONTEXT; }
 // what a word Tab fixed took the place of: back when that word goes (Composer::put_back)
 struct Replaced {
     Overrides was;
@@ -95,7 +99,9 @@ std::vector<Segment> convert(const std::vector<ustr>& readings, const Lexicon& l
                              const std::optional<ustr>& prev_word, const LmScorer* lm = nullptr,  // lm: 長句選字加強
                              std::optional<bool> alone = std::nullopt,  // the syllable is all that is typed (none: a run of one)
                              // the character usually typed right after the English word just before the run (#42)
-                             std::optional<char32_t> lead = std::nullopt);
+                             std::optional<char32_t> lead = std::nullopt,
+                             // set apart by spaces or marks (#108): a character picked STRONG_PICKS times counts in full
+                             bool apart = false);
 // log10 score of the best way to write these syllables (convert's search, no picks, nothing
 // before): how well a reading of a syllable reads with the ones around it, for 注音自動校正
 // (老 or 好 in 你老嗎). Empty if some syllable has no character.
@@ -139,6 +145,10 @@ public:
     // typed so far (Ctrl+, -> ，). Only the keys with a Chinese mark: false for the others,
     // letters and digits, which stay the app's shortcuts.
     bool type_full_punct(char32_t ch);
+    // Ctrl+V while typing (#107): the clipboard's text at the caret, each character a cell of its own shown as it is
+    // (one line of up to PASTE_MAX characters), or what is before the caret sent with it (several lines, or more).
+    // False with nothing typed (the app's paste).
+    bool paste(const ustr& text);
     void reset();
     // 接續前文選字 (#37): what is before the caret is no longer what was sent (the front end checks it): the model
     // reads no context until something is sent again
@@ -147,6 +157,9 @@ public:
         lm_units_.clear();
         ja_context_ = -1;  // (中日混打's Japanese context too)
         ja_sent_ = false;
+        sent_side_.clear();  // (#112: what is before the caret is not known)
+        sent_open_.clear();  // (#112, findings #394)
+        sent_tail_ = 0;  // (#98)
         ja_lm_context_.clear();
     }
     void keep_context(const ustr& context, const ustr& units) {  // (engine_main's flush, after reset)
@@ -158,6 +171,9 @@ public:
     // between keys (engine_main, after a reply), nothing typed: the model reads now the context the next run starts
     // from, not on its first syllable (#41: 141 ms on max). Only the time moves: no output changes (no Python twin)
     void warm() const;
+    // once the engine replied to a key (engine_main; the traces after each key): what a send learned written (#80), then
+    // warm (engine/composer.py after_reply)
+    void after_reply();
     bool toggle_full_width();
     bool toggle_simplified();  // 簡體輸出 (#32): Traditional <-> Simplified, remembered in the settings
     // 中日混打 (#36) on (the romaji table and dictionary, JaMixed) or off (nullptr): the letters that would be English are
@@ -268,12 +284,19 @@ private:
         std::map<int, std::pair<ustr, std::vector<JaPin>>> ja_pins;
         // (filled after the brace list above: new members go at the end)
         std::map<int, std::tuple<int, ustr, ustr, std::string>> mark_from;  // 標點記憶 (#83): mark_from_ as it was
+        std::map<int, int> pair_from;  // (#97 findings #341) pair_from_ as it was
         std::vector<UserModel::TouchChange> touched;  // #78: the phrases this commit renewed, as they were
         bool ja_sent = false;  // (中日混打: what was sent before ended in Japanese, findings #189)
         std::map<int, std::tuple<int, int, std::vector<JaPhrase>>> ja_predicted;  // (what Tab took, findings #202)
         std::vector<CorrectionMemory::Change> marks;    // 標點記憶 (#83): what this commit learned, as it was
         std::vector<CorrectionMemory::Change> ja_learned;  // 中日混打's phrases (plan 6) learned, as they were
         std::vector<CorrectionMemory::Change> ja_picked;   // ...and its picks (選字學習, plan 7), as they were
+        std::vector<CorrectionMemory::Change> fragments;   // #80: the fragments learned, as they were
+        std::string sent_side;  // #112: the side of what was sent before
+        ustr sent_open;         // #112 (findings #394): the opening brackets sent and not closed before
+        char32_t sent_tail = 0;  // #98: the last character sent before, when Chinese
+        std::map<std::pair<int, int>, std::pair<std::string, ustr>> context_held;  // #98 (findings #407)
+        std::vector<CorrectionMemory::Change> contexts;  // #98: what context.json learned, as it was
     };
 
     void clear_input();
@@ -288,6 +311,22 @@ private:
     ustr ja_lm_context_;  // the units of the last Japanese sent, the model's context (plan 5b)
     int ja_context_ = -1;  // the last Japanese word sent (its bigram number), -1 none
     bool ja_sent_ = false;  // ...what was sent last ended in Japanese: a mark alone is the Japanese side (#186, #189)
+    std::string sent_side_;  // 標點跟著前面的字 (#112): the side of the last character sent ("zh" "en" "ja"), "": unknown
+    ustr sent_open_;  // #112 (findings #394): the opening brackets sent and not closed yet, the last last
+    char32_t sent_tail_ = 0;  // #98: the last character sent when Chinese (the left neighbour at the buffer's start), 0
+    // #98 (engine/composer.py _pin_contexts, _context_around, _context_pins_by_key, _note_contexts, _touch_contexts,
+    // _forget_contexts)
+    std::map<std::pair<int, int>, std::pair<std::string, ustr>> context_keys_;  // (s, l) pinned -> (its key, it)
+    // (findings #404) (raw offset, count) of a place noted -> (its key, it), while a pick or the bar after it keeps it
+    std::map<std::pair<int, int>, std::pair<std::string, ustr>> context_held_;
+    void hold_contexts(int end);
+    std::vector<CorrectionMemory::Change> contexts_learned_;  // (learn_broken_words: for undo)
+    std::string context_around(int s, int e, const std::map<int, char32_t>& chars) const;
+    bool pin_contexts();
+    std::vector<std::tuple<int, int, std::string, ustr>> context_pins_by_key() const;
+    void note_contexts();
+    std::vector<CorrectionMemory::Change> touch_contexts(int end);
+    void forget_contexts(const std::vector<std::tuple<int, int, std::string, ustr>>& before, std::pair<int, int> picked);
     bool ends_japanese(const Token* last) const;  // a text ending in last ends in Japanese (romaji, a Japanese-side mark)
     bool japanese_mark(const Token& tok) const;   // the mark token tok is on the Japanese side (#186, #189)
     ustr lit_shown(const Token& tok) const;       // a typed punctuation key as shown (標點記憶 unless Japanese side)
@@ -331,8 +370,15 @@ private:
     void render();
     void render_text();  // (render without the 中日混打 memo set up)
     ustr as_typed(int start, const std::string& keys) const;
-    ustr lit_text(const ustr& value, const std::string& key) const;  // ...as 標點記憶 has it (#83)
-    ustr lit_base(const ustr& value, const std::string& key) const;  // ...before 標點記憶
+    ustr lit_text(const ustr& value, const std::string& key, const Token* tok = nullptr) const;  // ...as 標點記憶 has it (#83)
+    // ...before 標點記憶; 標點跟著前面的字 (#112): by what is before the mark - its token tok, else one typed at raw offset at
+    // (the caret when -1)
+    ustr lit_base(const ustr& value, const std::string& key, int at = -1, const Token* tok = nullptr) const;
+    // #112: the mark in half width (engine/composer.py _follow_half); key: the key typed, ) ] } as their opening bracket
+    bool follow_half(int at, const Token* tok, const std::string& key = "") const;
+    bool joins_english(const Token& t, bool at_end) const;  // #112: English (or letters for now) straight next to a mark
+    std::optional<ustr> open_bracket_before(size_t k) const;  // #112: the opening bracket not closed before tokens[k]
+    std::string token_side(const Token& t) const;      // #112: "zh" "en" "ja" for the marks after it, "" none
     ustr remembered(const ustr& mark) const;  // what a mark types by 標點記憶 (#83)
     // 標點記憶 (#83, engine/composer.py): mark_from_'s entry of a mark token while it holds its keys; a swap noted;
     // a mark sent as remembered used (#78); the marks before upto being sent learned (what changed, for undo)
@@ -351,12 +397,38 @@ private:
     int ja_cut(const Token& t, const ustr& kana, int offset) const;  // raw offset of the keys making kana[:offset], -1
     // picked (plan 7, may be null): the picks' changes (選字學習 learned with 預測提示 off too)
     std::vector<CorrectionMemory::Change> ja_learn(int upto, std::vector<CorrectionMemory::Change>* picked = nullptr);
+    // #80 (engine/composer.py _learn_fragments, _forget_fragments, _remembered_next)
+    std::vector<CorrectionMemory::Change> learn_fragments(int upto);
+    struct FragmentsBefore {  // (what is shown before a pick, by syllable as numbered then: forget_fragments)
+        std::vector<int> starts;  // each syllable's raw offset
+        std::map<int, char32_t> chars;
+        std::vector<ustr> readings;
+        std::vector<std::pair<int, int>> runs;
+    };
+    FragmentsBefore fragments_before() const;
+    void forget_fragments(std::pair<int, int> picked, const FragmentsBefore& before);
+    std::vector<Action> remembered_next(int a, int b);
+    std::optional<Action> writable_next(int s, const std::vector<ustr>& part, const ustr& typed, const ustr& word,
+                                        const std::vector<ustr>& syls) const;
     int syl_offset(int c) const;
     std::vector<int> stops() const;
     int caret_index() const;
     const Token* caret_token() const;
     std::optional<ustr> shown_mark(const Token* tok) const;  // #53
     const Token* bracket_partner(const Token& tok) const;
+    const Token* trailing_mark() const;  // #96
+    std::optional<ustr> closing_bracket() const;  // #97
+    bool type_over(char ch, bool ctrl = false);   // #97 findings #255, #258
+    bool romaji_before_caret() const;  // findings #261-#265: a closing key here goes in as ever...
+    bool typing_over_ = false;         // (key() inside that: no second round)
+    void close_between(const ustr& close);  // #97: a closing bracket joined at the caret, the caret before it
+    std::optional<std::pair<int, const Token*>> empty_pair() const;  // #97 findings #341 #346: (opener start, closer)
+    std::optional<int> opener_before(int at) const;  // #97 findings #346: where the opening bracket ending at at starts
+    bool japanese_at_caret() const;  // findings #339: the side a key typed at the caret is on
+    void settle_custom(int upto);  // findings #340: 個人詞庫's kept characters kept as a pick from the bar keeps them
+    // (#97 findings #341) start of a closing bracket joined for a pair -> start of the opening bracket it was joined for
+    std::map<int, int> pair_from_;
+    bool pair_close(char ch);               // #97: a closing key right after its opening bracket - the caret between
     bool punct_list();
     void swap_punct(const Action& a);
     int width(const Token& t) const;
@@ -379,8 +451,8 @@ private:
     enum class PinWay { None, Chars, Phrase };
     PinWay pin_way(const std::vector<ustr>& rds, const std::vector<ustr>& chars) const;
     void pin(int start, const std::vector<ustr>& rds, const std::vector<ustr>& chars);
-    bool open_candidates();
-    bool open_list();
+    bool open_candidates(bool end_mark = true);
+    bool open_list(bool end_mark = true);
     void simplified_list();  // 簡體輸出 (#32): Mainland words first, labels in Simplified characters
     ustr shown_phrase(int s, int l, const ustr& p) const;  // a phrase as shown and sent (#32)
     std::vector<TermChange> learn_terms(bool save = true, std::optional<int> end = std::nullopt);
@@ -436,7 +508,10 @@ private:
     void learn_overrides();
     // before: the conversion without the picks
     void learn_broken_words(const std::vector<Segment>& before);  // a word corrected by a pick inside it (部隊 to 不對)
+    // ...these syllables alone written text without phrase taught (#105: 選自 for 選字 taught, picked back once)
+    bool written_without(const std::vector<ustr>& rd, const ustr& key, const ustr& phrase, const ustr& text);
     void learn_tone_variant_words(const std::vector<Segment>& before);  // a pick making a word the dictionary has with other tones (下載)
+    void drop_context_neighbours();  // (findings #423) a context.json spelling's neighbour pins go before a pick keeps
     void keep_rest(int s, int l);  // a pick broke a word: the rest of it stays as it was
     void keep_before(int s, int l, const std::vector<Segment>& shown, bool own);  // a pick keeps what is before it
     void put_back();               // a word Tab fixed is gone: what it replaced comes back
@@ -457,11 +532,13 @@ private:
     void learn_what_learning_changed(const OrderedMap<ustr, OrderedMap<ustr, double>>& old_phrases);
     void do_commit();
     void remember(const ustr& text);
+    ustr unpasted(const ustr& text) const;  // text with what was pasted as spaces: never learned (#107, findings #370)
     bool may_split(const std::string& raw) const;
     bool chinese_before(size_t tok) const;
     bool is_symbol_key(size_t tok) const;
     void auto_commit();
     void commit_head();
+    void commit_until(int tok_start);  // what is typed up to raw offset tok_start (a token's start) sent (#107)
     int lm_action_depth_ = 0;  // (#59: entry points of the action being handled, LmAction in composer.cpp)
     int cand_index_before_grid_ = 0;  // the list's selection when → spread it out: Esc goes back to it (#68)
     bool key_special(const std::string& special);
@@ -469,6 +546,29 @@ private:
     void key_grid(const std::string& special);
     void key_cand_grid(const std::string& special);
     bool known_zhuyin_text(const ustr& sym) const;  // 注音文 picked before, or in 個人詞庫
+    // #104: 注音文 learned right after a syllable (好ㄉ under ㄏㄠˇ-~ㄉ) - see engine/composer.py _zhuyin_words
+    // start -> (reading before, 注音文, what ↓ picks back, for a mark "mem" or "ja" (else empty) and its default, as
+    // mark_from_ has them)
+    std::map<int, std::tuple<ustr, ustr, ustr, std::string, ustr>> auto_zhuyin_;
+    static ustr zhuyin_word_key(const ustr& reading, const ustr& sym);
+    ustr one_digit_sym(const Token& t) const;
+    ustr key_sym(const std::string& keys) const;
+    ustr keys_zhuyin_text(const std::string& keys) const;
+    ustr custom_zhuyin_word(const std::vector<Token>& before, const ustr& sym) const;
+    bool zhuyin_word_learned(const ustr& reading, const ustr& sym) const;
+    void zhuyin_words();
+    bool learn_zhuyin_word(int start, const ustr& sym, bool save = true);
+    bool learn_sent_zhuyin_words(int upto);
+    bool forget_sent_zhuyin_words(int upto);
+    bool zhuyin_word_to_learn(int start, const ustr& sym, ustr& key, ustr& phrase) const;
+    bool zhuyin_word_read(const std::vector<Token>& before, const Token& t, const Token* nxt, ustr& sym, std::string& r,
+                          std::string& kind, ustr& han) const;
+    void pin_kept(int start, const std::vector<ustr>& rds, const ustr& han);  // #104: 個人詞庫's characters kept
+    std::vector<std::tuple<int, std::vector<ustr>, ustr>> custom_pins_;      // ...of the words zhuyin_words read
+    bool zhuyin_word_model_ok(const std::vector<Token>& before, const ustr& reading, const ustr& sym,
+                              const std::string& keys, const std::string& kind) const;
+    ustr space_after_digit() const;
+    std::optional<Action> digit_zhuyin_alone() const;
     bool may_be_zhuyin_text(int start, std::string_view keys) const;  // ↑ may offer these keys' 注音文
     void learn_zhuyin_text(const ustr& text);       // picked: ↓ offers it the next time its keys are typed
     void replacement_bar(std::vector<ustr>& labels, std::vector<Action>& actions);
@@ -536,6 +636,15 @@ private:
     std::map<int, int> wide_;  // token start -> characters shown, where a syllable is not one (width)
     std::set<int> term_hidden_;  // zh token starts a shorter Mainland word leaves with nothing shown (#32)
     TermPicks term_picks_;
+    // findings #261-#268: a closing key typed right after romaji, before Tab's closing bracket, goes in as ever; then
+    // taken back (caret past the bracket) if it typed the same, the picks as they were before the key put back
+    struct PicksState {
+        std::vector<int> starts;
+        Overrides overrides;
+        TermPicks terms;
+        std::map<std::pair<int, int>, Replaced> replaced;
+    };
+    void drop_doubled_closer(int at, const PicksState& saved);
     std::map<int, ustr> plain_chars_;  // syllable -> its character as chosen, Traditional (suggest)
     std::map<int, ustr> plain_by_start_;  // zh token start -> its character as chosen (Traditional)
     std::vector<std::pair<int, int>> runs_;

@@ -233,6 +233,10 @@ Json EngineHost::handle_now(Session& s, const Json& req) {
         } else if (op == "ctrl_punct") {
             // Ctrl + a punctuation key (the setting ctrl_full_punct): its full-width mark
             if (auto ch = one_char(req.get("ch"))) handled = c.type_full_punct(*ch);
+        } else if (op == "paste") {
+            // Ctrl+V while typing (#107): the clipboard's text the input method read - at the caret, or sent with what is
+            // before the caret (several lines, or more than 500 characters)
+            handled = c.paste(from_utf8(text("text")));
         } else if (op == "pick_fill") {
             // clicked in 快速填入: that one
             auto* v = req.get("index");
@@ -300,7 +304,7 @@ Json EngineHost::handle_now(Session& s, const Json& req) {
 void EngineHost::warm(Session& s) {
     std::lock_guard<std::mutex> guard(lock_);
     try {
-        if (s.c) s.c->warm();
+        if (s.c) s.c->after_reply();  // (#80: what a send learned written, then warm)
     } catch (...) {
     }
 }

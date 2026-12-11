@@ -239,7 +239,7 @@ class RulesTest(unittest.TestCase):
                      "cpp/tools/compare_probe.txt", "icons/全英輸入.svg", "cpp/common/anim_image.cpp",
                      "cpp/tip/key_record.cpp", "cpp/tools/key_record_test.cpp", "tests/test_key_record.py",
                      "tests/test_backup_covers.py", "tests/test_installer_lists.py", "tests/test_settings_preview.py",
-                     "tests/test_config_defaults.py", "icons/中日混打.svg"):
+                     "tests/test_config_defaults.py", "icons/中日混打.svg", "tests/test_guard_auto_ask.py"):
             self.assertEqual(sync.rule_of(path)[0], sync.DROP, path)
         self.assertEqual(sync.rule_of("icons/中英混打.svg")[0], sync.TAKE)
         # the settings page is brought in as it is (macos/apps/settings.mm shows it), its test with it
