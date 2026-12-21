@@ -16,7 +16,14 @@
 
 ### 用安裝包（不必建置）
 
-`make dist` 做出的 `DualityIME-版本-macOS.zip`（Apple 晶片和 Intel 共用）：解壓縮後打開「終端機」，輸入 `bash ` 再把資料夾裡的 `install.sh` 拖進去，按 Return，再照下面「第一次安裝後」加進輸入方式。安裝包沒有經過 Apple 公證，`install.sh` 會拿掉下載檔案的隔離標記；移除用同一個資料夾裡的 `uninstall.sh`
+1. 到 [Releases](https://github.com/Azazel-1172/DualityIME_macOS/releases) 下載最新的 **`DualityIME-X.Y.Z-macOS.zip`**（X.Y.Z 是版本號；Apple 晶片和 Intel Mac 共用同一個）
+2. 點兩下解壓縮，打開「終端機」（應用程式 > 工具程式），輸入 `bash `（後面有一個空白），把資料夾裡的 `install.sh` 拖進終端機視窗，按 Return
+3. 照下面「第一次安裝後」把兩儀輸入法加進輸入方式
+
+- 安裝包沒有經過 Apple 公證，`install.sh` 會拿掉下載檔案的隔離標記，macOS 才不會擋下輸入法；不需要系統管理員密碼
+- 更新：下載新版的安裝包再做一次 1、2 步，打字記憶和設定都會保留
+- 移除：同樣在終端機執行資料夾裡的 `uninstall.sh`
+- 做安裝包：`make dist`（見 [macos/README.md](macos/README.md)）
 
 ### 自己建置
 
