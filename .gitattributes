@@ -1,17 +1,15 @@
-# Windows scripts must keep CRLF line endings or cmd / PowerShell may misread them
-*.bat text eol=crlf
-*.ps1 text eol=crlf
+# line endings as git stores them (make sync writes upstream's files as they are in its commits)
 *.py text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 *.json text eol=lf
-*.bin binary
-*.ico binary
-*.exe binary
 *.cpp text eol=lf
 *.h text eol=lf
-*.rc text eol=lf
-*.def text eol=lf
-*.cmd text eol=crlf
-CMakeLists.txt text eol=lf
-*.dll binary
+*.mm text eol=lf
+*.plist text eol=lf
+*.strings text eol=lf
+*.svg text eol=lf
+Makefile text eol=lf
+*.bin binary
+*.tiff binary
+*.png binary

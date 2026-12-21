@@ -8,7 +8,8 @@ const LOOK_PRESETS = [
   ["墨黑", "#151515", "#f0f0f0", "#3a82f6"]];
 // [key, tab name] (each window's photo frame: frame.js lookFrame)
 const LOOK_WINDOWS = [
-  ["cand", "候選字視窗"], ["tip", "補字提示"], ["mode", "中英提示"],
+  ["cand", "候選字視窗"], ["tip", "補字提示"], ["mode", "模式提示"],
+  ["notice", "訊息提示"],  // (#73 design, the user 2026-11-25: a long message at the caret, a look of its own)
   ["fill", "快速填入清單"], ["keyboard", "符號鍵盤"], ["bar", "替換列"]];
 const LOOK_NEW_PHOTO = { image: "", fade: 45, zoom: 100, x: 0.5, y: 0.5 };
 
@@ -100,6 +101,15 @@ function lookCard() {
     return box;
   }
 
+  // (#100, the user 2026-11-28: 全部's photo removed or replaced - the windows following it drop the fade, zoom and place
+  // they had for the old one, following 全部 wholly again; a window with a photo of its own keeps its settings. The user
+  // 2026-11-30: a window removed alone goes back to following too - 全部 removed, everyone is at the default and its dot
+  // meant nothing any more; replaced is removed then picked)
+  function dropTweaks() {
+    for (const k of Object.keys(A.windows))
+      if (!(typeof A.windows[k].image === "string" && A.windows[k].image)) delete A.windows[k];
+  }
+
   function photoRows() {
     const look = tab === "all" ? A.all : (A.windows[tab] || {});
     const own = tab === "all" ? !!A.all.image : typeof look.image === "string";
@@ -113,22 +123,34 @@ function lookCard() {
       if (!r) return;
       urls[r.file] = r.url;
       delete sizes[r.file];  // (the same file name, another photo)
-      Object.assign(editing(), { image: r.file, name: r.name || r.file });
+      // (#100, the user 2026-11-28 「換了一張照片，理論上就是先移除後上傳」: a new photo starts from the defaults - fade,
+      // zoom, place - on 全部 and on a window alike; on 全部 the windows following its photo drop theirs)
+      const { fade, zoom, x, y } = LOOK_NEW_PHOTO;
+      Object.assign(editing(), { image: r.file, name: r.name || r.file, fade, zoom, x, y });
+      if (tab === "all") dropTweaks();
       save();
       draw();
     });
-    const remove = h("button", { class: "btn", type: "button", disabled: !own }, "移除");
+    // (a window's 移除: it has no photo then, its own or 全部's - "" is "none" to the IME too, cpp/tip/appearance.cpp;
+    // 跟隨全部 brings 全部's back - #87, the user 2026-11-26)
+    const remove = h("button", { class: "btn", type: "button", disabled: !(own ? look.image : tab !== "all" && A.all.image) }, "移除");
     remove.addEventListener("click", async () => {
-      await api("removeImage", { slot: tab }).catch(() => null);
-      if (tab === "all") Object.assign(A.all, { image: "", name: "" });
-      else { delete A.windows[tab].image; delete A.windows[tab].name; }
+      if (own) await api("removeImage", { slot: tab }).catch(() => null);
+      // (#100, the user 2026-11-28: 移除 empties its photo settings too - back to what a new photo starts from; on 全部 the
+      // windows without a photo of their own drop theirs - removed alone too, the user 2026-11-30 - one with its own stays)
+      const { fade, zoom, x, y } = LOOK_NEW_PHOTO;
+      if (tab === "all") { Object.assign(A.all, { image: "", name: "", fade, zoom, x, y }); dropTweaks(); }
+      else Object.assign(editing(), { image: "", name: "", fade, zoom, x, y });
       save();
       draw();
     });
     const cur = lookOf(tab === "all" ? "" : tab);
+    // (#100, the user 2026-11-30: no photo shown on this tab - 全部 without one, a window removed alone, or following 全部
+    // that has none - its fade and zoom are locked; the photo can't be dragged either, as there is none in the preview)
+    const photo = tab === "all" ? !!A.all.image : typeof look.image === "string" ? !!look.image : !!A.all.image;
     const slider = (label, min, max, field, unit) => {
       const value = h("span", { class: "look-value" }, `${Math.round(cur[field])}${unit}`);
-      const input = h("input", { type: "range", min, max, value: Math.round(cur[field]), "aria-label": label });
+      const input = h("input", { type: "range", min, max, value: Math.round(cur[field]), "aria-label": label, disabled: !photo });
       input.addEventListener("input", () => { editing()[field] = +input.value; value.textContent = `${input.value}${unit}`; drawPreview(); drawTabs(); });
       // (the first change of a window's own: drawn again so 跟隨全部 shows at once; else the slider keeps
       // the focus, its arrow keys fire change on every step)
@@ -177,6 +199,8 @@ function lookCard() {
       }
       case "tip": return `<div class="lp-c">時間 <span style="color:${th.label}">Tab</span></div>`;
       case "mode": return `<div class="lp-c lp-big">中</div>`;
+      // (#73 design, the user 2026-11-25: a long message at the caret has a look of its own)
+      case "notice": return `<div class="lp-c">Insert 沒有放開</div>`;
       case "fill": return `<div class="lp-title" style="color:${th.label}">快速填入</div>` +
         `<div class="lp-c lp-row">sample@example.com<span style="color:${th.label}">[email]</span></div>` +
         `<div class="lp-c lp-row" style="${sel}">王小明<span>[name1]</span></div>` +
@@ -184,11 +208,34 @@ function lookCard() {
         `<div class="lp-c lp-row">0912-345-678<span style="color:${th.label}">[phone]</span></div>` +
         `<div class="lp-c lp-row">感謝您的幫忙<span style="color:${th.label}">[tks]</span></div>`;
       case "keyboard": {
-        const k = (l, s, on) => `<div class="lp-key" style="${on ? sel : ""}"><i>${l}</i>${s}</div>`;
-        return `<div class="lp-tabs"><span style="${sel}">一般</span><span>數學</span><span>特殊</span></div>` +
-          `<div class="lp-keys">${k("Q", "《")}${k("W", "》")}${k("E", "「", true)}${k("R", "」")}${k("T", "『")}${k("Y", "』")}${k("U", "【")}${k("I", "】")}</div>` +
-          `<div class="lp-keys">${k("A", "※")}${k("S", "＊")}${k("D", "○")}${k("F", "●")}${k("G", "，")}${k("H", "、")}${k("J", "。")}${k("K", "；")}</div>` +
-          `<div class="lp-keys">${k("Z", "！")}${k("X", "？")}${k("C", "…")}${k("V", "‥")}${k("B", "—")}${k("N", "｛")}${k("M", "｝")}</div>`;
+        // laid out as the IME draws it (cpp/tip/ui.cpp SymbolKeyboard::build): 4 staggered rows filling the 918 x 292
+        // window, the built-in 一般 page (engine/symbols.py PAGES[0]) - the preview's keys sat in its top left corner
+        // before; no Tab / Caps / Shift / Enter / ⬅ (they type nothing and cannot be set - the user 2026-11-25)
+        const UNIT = 56, GAP = 6, KEY_H = 50, PAD = 14, TAB_H = 46, W = 13 * UNIT + 13 * GAP + UNIT * 1.5;
+        const ROWS = ["`1234567890-=", "qwertyuiop[]\\", "asdfghjkl;'", "zxcvbnm,./"];
+        const PAGE = ["`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "《", "》", "〈", "〉", "“", "”",
+          "【", "】", "（", "）", "〔", "〕", "＼", "※", "＊", "○", "●", "「", "」", "『", "』", "：", "；", "、", "！", "？",
+          "…", "‥", "—", "｛", "｝", "，", "。", "／"];
+        const at = (x, y, w, hh) => `left:${x}px;top:${y}px;width:${w}px;height:${hh}px`;
+        const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+        let html = "", index = 0;
+        ["一般", "數學", "特殊"].forEach((name, p) => {
+          html += `<div class="lp-kb-tab" style="${at(PAD + p * 112, PAD, 100, TAB_H - 12)}${p === 0 ? ";" + sel : ""}">${name}</div>`;
+        });
+        html += `<div class="lp-kb-close" style="${at(PAD + W - 34, PAD + 2, 30, 30)}">×</div>`;
+        ROWS.forEach((row, r) => {
+          const y = PAD + TAB_H + r * (KEY_H + GAP);
+          let x = PAD;
+          const l = r === 0 ? 0 : r === 1 ? UNIT * 1.5 : Math.floor((W - row.length * UNIT - (row.length + 1) * GAP) / 2);
+          if (l) x += l + GAP;
+          for (const ch of row) {
+            const on = index === 15;  // (E highlighted, as the list's first item is elsewhere)
+            html += `<div class="lp-key" style="${at(x, y, UNIT, KEY_H)}${on ? ";" + sel : ""}"><i>${esc(ch.toUpperCase())}</i>${esc(PAGE[index])}</div>`;
+            index++;
+            x += UNIT + GAP;
+          }
+        });
+        return html;
       }
       case "bar": return `<div class="lp-bar">${["ㄋㄧˇ", "s以", "suˇ", "su3"].map((t, i) => `<span${i === 0 ? ` style="${sel}"` : ""}>${t}</span>`).join("")}</div>`;
       default: return "";
@@ -196,7 +243,7 @@ function lookCard() {
   }
   // the preview's size of the windows whose size follows what they show (DIP); the candidate list, quick fill
   // and keyboard are drawn as big as their photo frame (a whole page, frame.js), smaller to fit (#35)
-  const PREVIEW = { tip: [96, 30], mode: [40, 40], bar: [300, 44] };
+  const PREVIEW = { tip: [96, 30], mode: [40, 40], notice: [130, 30], bar: [300, 44] };
   function candFont() { return Math.min(48, Math.max(10, Number(S.config.cand_font_size) || 18)); }
   function frameOf(key) {
     const keys = candKeys();
@@ -235,7 +282,9 @@ function lookCard() {
       const look = lookOf(key), file = imageOf(key);
       const size = file ? await photoSize(file) : null;
       if (n !== drawing) return;
-      const win = h("div", { class: "lp-win" + (key === "keyboard" ? " lp-keyboard" : "") + (tab === key || (tab === "all" && !A.windows[key]) ? " lp-cur" : ""),
+      // (framed: what this tab changes - on 全部, a window following its photo or its settings, #88)
+      const follows = !A.windows[key] || typeof A.windows[key].image !== "string";
+      const win = h("div", { class: "lp-win" + (key === "keyboard" ? " lp-keyboard" : "") + (tab === key || (tab === "all" && follows) ? " lp-cur" : ""),
         style: `width:${w * f}px;height:${h0 * f}px;background:${key === "keyboard" ? th.bg : th.bg};color:${th.text};border-color:${th.border}` });
       win.style.setProperty("--key", size ? "rgba(255,255,255," + (lookLuminance(A.text) > 0.5 ? 0.14 : 0.55) + ")" : th.key);
       // (the keys' border over a photo as the IME draws it: grey under light text, white under dark)
@@ -318,6 +367,6 @@ function lookCard() {
   }
   draw();
   return card(
-    row("自訂外觀", "候選字視窗、補字提示、中英提示、快速填入清單、符號鍵盤、替換列與注音提示，換成自己的顏色或照片", mode),
+    row("自訂外觀", "候選字視窗、補字提示、模式提示、訊息提示、快速填入清單、符號鍵盤、替換列與注音提示，換成自己的顏色或照片", mode),
     body);
 }

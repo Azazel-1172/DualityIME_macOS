@@ -33,7 +33,7 @@ from engine.lexicon import Lexicon  # noqa: E402
 from engine.zhuyin import reading_to_keys  # noqa: E402
 from autocorrect_eval import natural_sentences  # noqa: E402
 
-EXE = os.path.join(ROOT, "cpp", "build", "x64-Release", "sz_trace.exe")
+EXE = os.path.join(ROOT, "macos", "build", "sz_trace")
 DATA = os.path.join(ROOT, "data")
 CONFIGS = [  # (name, settings)
     ("lm on,  autocorrect off", {"long_sentence": True, "autocorrect": False}),

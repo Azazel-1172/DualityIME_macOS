@@ -1,0 +1,14 @@
+# End-to-end checks of a syllable set apart by spaces or marks (#108; spaced_single_user.json: 唉 picked 8 times, 郝 8
+# times): it is typed as alone, its picks in full (the user 2026-11-29: 唉 恨拳頭 came out 埃 恨拳頭); English with a
+# space at the buffer's edge sets it apart (OK 郝), Chinese beyond the English keeps it in a sentence (這樣OK 好)
+#   make e2e E2E=cpp/tools/spaced_single_cases.txt
+# e2e-args: -User cpp/tools/spaced_single_user.json
+9  cp4fm06w.6{ENTER} => 唉 恨拳頭
+9  ji3{ENTER} => 唉 我
+9 ,cp4{ENTER} => 唉,恨
+(9 ){ENTER} => (唉)
+cp4fm06w.6 9 {ENTER} => 恨拳頭 唉
+OK cl3{ENTER} => OK 郝
+cl3 OK{ENTER} => 郝 OK
+5k4u;4OK cl3{ENTER} => 這樣OK 好
+2j6python cl3{ENTER} => 讀python 好

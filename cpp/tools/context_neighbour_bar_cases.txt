@@ -1,0 +1,10 @@
+# End-to-end check of #98 context memory with the bar beside a remembered spelling (one engine for all lines): 是 picked
+# twice in 測試咖哩 at the start - 測是 is remembered between the start and 咖 and shown there with 咖 kept beside it
+# (findings #419); then xu3 taken from the bar for 哩: 咖 is kept by it only as any character shown, and 咖 is no
+# character of ㄍㄚ alone, so it is read again - 嘎 (findings #426: kept with the spelling, it was sent as ㄘㄜˋㄕˋㄍㄚxu3;
+# the list's pick: context_neighbour_cases.txt)
+#   make e2e E2E=cpp/tools/context_neighbour_bar_cases.txt
+hk4g4e8 xu3{HOME}{RIGHT}{DOWN}1{ENTER} => 測是咖哩
+hk4g4e8 xu3{HOME}{RIGHT}{DOWN}1{ENTER} => 測是咖哩
+hk4g4e8 xu3{ENTER} => 測是咖哩
+hk4g4e8 xu3{HOME}{RIGHT}{RIGHT}{RIGHT}{UP}{RIGHT}{RIGHT}{RIGHT}{ENTER}{ENTER} => 測是嘎xu3

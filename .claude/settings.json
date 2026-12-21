@@ -1,22 +1,10 @@
 {
   "permissions": {
-    "allow": [
-      "Bash",
-      "PowerShell",
-      "Edit",
-      "Write",
-      "NotebookEdit"
-    ],
     "deny": [
       "Read(.env)",
       "Read(.env.*)",
-      "Read(cpp/build/**)"
+      "Read(macos/build/obj/**)"
     ]
-  },
-  "attribution": {
-    "commit": "",
-    "pr": "",
-    "sessionUrl": false
   },
   "hooks": {
     "PreToolUse": [
@@ -25,49 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "py -3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_paths.py\""
-          }
-        ]
-      },
-      {
-        "matcher": "Bash|PowerShell",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "py -3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_bash.py\""
-          }
-        ]
-      },
-      {
-        "matcher": "Agent|Task|Edit|Write|NotebookEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "py -3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_check.py\""
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "py -3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/format_file.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "SessionStart": [
-      {
-        "matcher": "startup|resume|clear|compact",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "py -3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/session_context.py\"",
-            "timeout": 90
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/macos/tools/guard_synced.py\""
           }
         ]
       }

@@ -1,0 +1,11 @@
+# e2e-args: -Config cpp/tools/long_sentence_off.json
+# #105: a pick joining characters on their own into a word of the dictionary is learned with one pick (選字 typed is
+# 選｜自, 字 picked: 選字 from then on - before, only 字 was learned and 選自 came back however often it was picked);
+# picked back once, what is written without it comes back (選自); any length (定影業, 液 picked: 定影液). 長句選字加強 off:
+# the light model writes 選字 by itself (the user's max writes 選自). One engine for all lines: the memory carries over.
+vm03y4{LEFT}{DOWN}2{ENTER} => 選字
+vm03y4{ENTER} => 選字
+vm03y4{LEFT}{DOWN}2{ENTER} => 選自
+vm03y4{ENTER} => 選自
+2u/4u/3u,4{LEFT}{DOWN}5{ENTER} => 定影液
+2u/4u/3u,4{ENTER} => 定影液

@@ -19,7 +19,9 @@ A state is one position: its K and V for every layer, a link to the state before
 the logits of the next character are made from. Scores, among a syllable's candidates, as engine/lm.py CharLM.scores.
 
 lm.bin version 2 layout (little endian), made by tools/lm/next/export_next.py:
-    b"DLM2", u32 x len(HEADER) (HEADER below)
+    b"DLM2", u32 x len(HEADER) (HEADER below); version 3 (2026-12-04) adds one u32 after it, the tier the model was
+    made for (TIERS: 1 plus, 2 max), so a file is never run under another tier's parameters (engine/lm.py load_file,
+    cpp LanguageModel::get); tools/lm/next/stamp_tier.py gives a version 2 file its tier without converting it again
     u32 byte length + the vocabulary, UTF-8, one character per line ("<en>" at 2: English and letters-and-digits)
     u32 byte length + the order thresholds, UTF-8 "reading<TAB>q16" lines (composer ORDER_LM_THRESHOLDS_Q16 for it)
     the arrays of array_names(arch, layers), each as u32 element count + data (int8 where marked, else int32)
@@ -29,9 +31,12 @@ import re
 import struct
 
 from .lm import ACT_RANGE, EN_MARK, EXP_RANGE, LN2_Q, LOG_BITS, LOG_SIZE, MUL_SHIFT, ONE, Q, _numpy, act, requant
+from .lm_units import END_MARK, END_TOKEN, PAUSE_MARK, PAUSE_TOKEN
 
 MAGIC = b"DLM2"
-VERSION = 2
+VERSION = 3
+VERSIONS = (2, 3)  # (2: no tier recorded, read but refused by engine/lm.py load_file)
+TIERS = {1: "plus", 2: "max"}  # (version 3's tier field)
 ARCH_TF, ARCH_GA = 1, 2
 EN_ID = 2      # "<en>": an English or letters-and-digits run (tools/lm/next/text.py)
 HEADER = ("version", "arch", "q", "mul_shift", "vocab", "emb", "dim", "layers", "heads", "ffn", "act_range",
@@ -151,8 +156,10 @@ class NextLM:
     knows_english = True
 
     def __init__(self, path=None):
-        """Reads a version 2 lm.bin; raises ValueError (or OSError) when it cannot. Tests fill it with setup()."""
+        """Reads a version 2 or 3 lm.bin; raises ValueError (or OSError) when it cannot. Tests fill it with setup().
+        file_tier: the tier a version 3 file records ("plus" / "max"), None for version 2."""
         _np()
+        self.file_tier = None
         if path is not None:
             self._read(path)
 
@@ -164,11 +171,20 @@ class NextLM:
         if data[:4] != MAGIC or len(data) < head + 8:
             raise ValueError(f"{path}: not a version 2 language model file")
         h = dict(zip(HEADER, struct.unpack_from("<%dI" % len(HEADER), data, 4)))
-        mine = {"version": VERSION, "q": Q, "mul_shift": MUL_SHIFT, "act_range": ACT_RANGE, "exp_range": EXP_RANGE,
-                "log_bits": LOG_BITS}
+        if h["version"] not in VERSIONS:
+            raise ValueError(f"{path}: version {h['version']}, expected one of {VERSIONS}")
+        mine = {"q": Q, "mul_shift": MUL_SHIFT, "act_range": ACT_RANGE, "exp_range": EXP_RANGE, "log_bits": LOG_BITS}
         for k, v in mine.items():
             if h[k] != v:
                 raise ValueError(f"{path}: {k} is {h[k]}, expected {v}")
+        if h["version"] == 3:
+            if len(data) < head + 12:
+                raise ValueError(f"{path}: no tier after the header")
+            code, = struct.unpack_from("<I", data, head)
+            if code not in TIERS:
+                raise ValueError(f"{path}: tier {code}, expected one of {sorted(TIERS)}")
+            self.file_tier = TIERS[code]
+            head += 4
         if h["arch"] not in (ARCH_TF, ARCH_GA) or h["heads"] == 0 or h["dim"] % h["heads"]:
             raise ValueError(f"{path}: arch {h['arch']}, heads {h['heads']}")
         # (sizes no model has, as the C++ engine refuses them before allocating: a file loads in both or neither)
@@ -224,6 +240,12 @@ class NextLM:
         self.h, self.t, self.vocab = dict(h), t, vocab
         self.ids = {c: i for i, c in enumerate(vocab)}
         self.ids[EN_MARK] = EN_ID  # (what the engine writes for "<en>" in a context)
+        # #48 version B: a vocabulary ending with the pause and end tokens (engine/lm_units.py, version 1) reads
+        # boundary_units contexts - the marks the engine writes map to them; any other model never sees a mark
+        self.knows_boundaries = vocab[-2:] == [PAUSE_TOKEN, END_TOKEN]
+        if self.knows_boundaries:
+            self.ids[PAUSE_MARK] = len(vocab) - 2
+            self.ids[END_MARK] = len(vocab) - 1
         self.arch, self.layers, self.heads = h["arch"], h["layers"], h["heads"]
         self.dim, self.dh = h["dim"], h["dim"] // h["heads"]
         self.lm_weight = h["lm_weight_milli"] / 1000.0

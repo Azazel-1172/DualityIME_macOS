@@ -22,7 +22,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 from engine import lm as language_model  # noqa: E402
 from engine.lexicon import DATA_DIR, Lexicon  # noqa: E402
 
-EXE = os.path.join(ROOT, "cpp", "build", "x64-Release", "sz_trace.exe")
+EXE = os.path.join(ROOT, "macos", "build", "sz_trace")
 
 
 def cases(lm, count, seed):

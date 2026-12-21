@@ -45,8 +45,8 @@ void Script::load(const std::wstring& data_dir) {
     static const wchar_t* const kSteps[][2] = {{L"TWVariantsRevPhrases.txt", L"TWVariantsRev.txt"},
                                                {L"TSPhrases.txt", L"TSCharacters.txt"}};
     std::wstring folder = data_dir;
-    if (!folder.empty() && folder.back() != L'\\' && folder.back() != L'/') folder += L"\\";
-    folder += L"opencc\\";
+    if (!folder.empty() && folder.back() != L'/' && folder.back() != L'/') folder += L"/";
+    folder += L"opencc/";
     steps_.clear();
     for (auto& names : kSteps) {
         Step step;

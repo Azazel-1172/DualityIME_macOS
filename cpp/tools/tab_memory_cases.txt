@@ -1,0 +1,18 @@
+# End-to-end checks of #80 (the user 2026-11-29: Tab's hint learns the Chinese the user sends): 2-4 characters sent twice
+# come first after what is typed (好辣 twice: 好 then Tab is 好辣, 3.3.1 gives 好像); a character picked away forgets them
+# (改了就忘: 蠟 picked in 好辣, 好 then Tab is 好像 again); one Tab could not write is not hinted (findings #380: 彎 then
+# Tab was 彎莫角 after 拐彎抹角 twice - 抹 is ㄇㄛˋ only in the word), 拐彎 then Tab still gives the whole word; a word
+# picked once comes at once (findings #387: 權力 picked, 權 then Tab is 權力 - 權利 without it). One engine for
+# all lines: the memory carries over.
+#   make e2e E2E=cpp/tools/tab_memory_cases.txt
+cl3x84{ENTER} => 好辣
+cl3x84{ENTER} => 好辣
+cl3{TAB}{ENTER} => 好辣
+cl3x84{DOWN}4{ENTER}{ENTER} => 好蠟
+cl3{TAB}{ENTER} => 好像
+ej93j0 ai4rul3{ENTER} => 拐彎抹角
+ej93j0 ai4rul3{ENTER} => 拐彎抹角
+j0 {DOWN}2{TAB}{ENTER} => 彎曲
+ej93j0 {TAB}{ENTER} => 拐彎抹角
+fm06xu4{HOME}{DOWN}1{ENTER} => 權力
+fm06{DOWN}2{TAB}{ENTER} => 權力

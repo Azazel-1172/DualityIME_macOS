@@ -25,6 +25,13 @@ def main(user_path, script_path, config_path=None):
     table, lexicon, english, user, bigram, config = load_resources(user_path, config_path)
     user.today = lambda: 20000
     c = Composer(table, lexicon, english, user, bigram, config)
+    # (not a setting: "ja_mixed" in the config file types every line in 中日混打, #36 - tools/compare.py)
+    if config_path and os.path.exists(config_path):
+        import json
+        with open(config_path, encoding="utf-8-sig") as f:
+            if json.load(f).get("ja_mixed"):
+                from engine.ja_mixed import JaMixed
+                c.set_japanese(JaMixed.load())
     out = []
     with open(script_path, encoding="utf-8") as f:
         lines = f.read().split("\n")
@@ -58,6 +65,8 @@ def main(user_path, script_path, config_path=None):
                     extra = "1" if c.key("{", caps=caps) else "0"
                 elif name[0] == "#":
                     extra = "1" if c.type_literal(name[1]) else "0"
+                elif name.startswith("PASTE:"):  # Ctrl+V while typing (#107): \\n in the text is a line break (\\r\\n)
+                    extra = "1" if c.paste(name[6:].replace("\\n", "\r\n")) else "0"
                 elif name[0] == "^":  # Ctrl + a key: the full-width mark (setting ctrl_full_punct)
                     extra = "1" if c.type_full_punct(name[1]) else "0"
                 else:
@@ -68,6 +77,7 @@ def main(user_path, script_path, config_path=None):
                     ch = ch.swapcase()
                 extra = "1" if c.key(ch, caps=caps) else "0"
                 i += 1
+            c.after_reply()  # (as the engine after each reply, trace.cpp too: #80's file written)
             out.append(state(c, extra))
         # each line ends the sentence
         if c.symbol_page is not None:
@@ -76,6 +86,7 @@ def main(user_path, script_path, config_path=None):
             c.key(special="ESC")
         if c.raw:
             c.key(special="ENTER")
+            c.after_reply()
             out.append(state(c, "end"))
     sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8"))
 
@@ -90,5 +101,9 @@ if __name__ == "__main__":
         if args[i + 1] not in ("plus", "max"):
             sys.exit(f"--tier plus|max <file>, not {args[i + 1]}")
         lm.TIER_FILES[args[i + 1]] = os.path.abspath(args[i + 2])  # (absolute: os.path.join keeps it as it is)
+        try:  # (the file must record that tier: else the engine would run light's model and say nothing - 2026-12-04)
+            lm.load_file(args[i + 2], args[i + 1])
+        except (OSError, ValueError) as e:
+            sys.exit(f"--tier {args[i + 1]} {args[i + 2]}: {e}")
         del args[i:i + 3]
     main(*args[:3])

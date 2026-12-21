@@ -1,0 +1,6 @@
+# #107 Ctrl+V while typing, in a box that talks TSF itself (Word, Chrome): several lines pasted - a line break goes out as
+# one character, so the text kept and the caret agree (e2e 2026-12-02: \r\n left 好 a character off, 你a好{NL}b, and the
+# last Enter's line break after 你好). paste_cases.txt has the same through the IMM32 layer.
+su3cl3{LEFT}{PASTE:a\nb}{ENTER} => 你a{NL}b好
+su3cl3{PASTE:a\nb}{ENTER} => 你好a{NL}b
+su3cl3{LEFT}{LEFT}{PASTE:x\ny}cl3{ENTER} => x{NL}y好你好

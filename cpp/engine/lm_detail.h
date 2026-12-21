@@ -6,11 +6,7 @@
 #include <cstdio>
 #include <vector>
 
-#if defined(_M_X64) || defined(_M_IX86)
-#include <immintrin.h>
-#include <intrin.h>
-#define SZ_LM_X86 1
-#endif
+#include "lm_pool.h"
 
 namespace sz::lmq {
 
@@ -52,61 +48,10 @@ inline int32_t dot_scalar(const int8_t* w, const int16_t* x, int n) {
     return acc;
 }
 
-#ifdef SZ_LM_X86
-// (the same exact integer sum in another order: identical while nothing overflows)
-inline int32_t dot_avx2(const int8_t* w, const int16_t* x, int n) {
-    __m256i acc = _mm256_setzero_si256();
-    int j = 0;
-    for (; j + 16 <= n; j += 16) {
-        __m256i w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + j)));
-        __m256i x16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(w16, x16));
-    }
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    int32_t r = _mm_cvtsi128_si32(s);
-    for (; j < n; ++j) r += static_cast<int32_t>(w[j]) * static_cast<int32_t>(x[j]);
-    return r;
-}
-
-inline int32_t hsum(__m256i v) {
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    return _mm_cvtsi128_si32(s);
-}
-
-// four rows by one vector: each piece of the vector loaded once (the same sums as dot_avx2)
-inline void dot4_avx2(const int8_t* w, size_t stride, const int16_t* x, int n, int32_t* out) {
-    __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
-    int j = 0;
-    for (; j + 16 <= n; j += 16) {
-        __m256i x16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j));
-        auto row = [&](size_t r) {
-            return _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + r * stride + j)));
-        };
-        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(row(0), x16));
-        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(row(1), x16));
-        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(row(2), x16));
-        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(row(3), x16));
-    }
-    out[0] = hsum(a0);
-    out[1] = hsum(a1);
-    out[2] = hsum(a2);
-    out[3] = hsum(a3);
-    for (; j < n; ++j)
-        for (size_t r = 0; r < 4; ++r) out[r] += static_cast<int32_t>(w[r * stride + j]) * static_cast<int32_t>(x[j]);
-}
-#endif
-
 // the vector path: AVX2 there and not turned off (DUALITYIME_LM_SCALAR=1)
 bool use_avx2();
 
 inline int32_t dot(bool avx2, const int8_t* row, const int16_t* x, int n) {
-#ifdef SZ_LM_X86
-    if (avx2) return dot_avx2(row, x, n);
-#endif
     (void)avx2;
     return dot_scalar(row, x, n);
 }
@@ -122,9 +67,14 @@ inline std::vector<int64_t> unit_scores(bool avx2, const std::vector<int8_t>& em
     constexpr size_t CHUNK = 32;  // (states at a time: their int16 copies stay in the cache)
     const size_t V_ = static_cast<size_t>(V), E_ = static_cast<size_t>(E);
     std::vector<int64_t> out(ps.size());
-    std::vector<int64_t> lg;
-    for (size_t b0 = 0; b0 < ps.size(); b0 += CHUNK) {
+    // each chunk a task, on several threads for many states (#59): its own outputs, its slot's logits buffer
+    const int slots = ps.size() * V_ * E_ >= PARALLEL_MACS ? threads() : 1;
+    std::vector<std::vector<int64_t>> lgs(static_cast<size_t>(slots));
+    const size_t chunks = (ps.size() + CHUNK - 1) / CHUNK;
+    parallel_for(chunks, slots, [&](size_t q, int slot) {
+        const size_t b0 = q * CHUNK;
         const size_t B = std::min(CHUNK, ps.size() - b0);
+        std::vector<int64_t>& lg = lgs[static_cast<size_t>(slot)];
         lg.assign(B * V_, 0);
         std::vector<size_t> fast;  // (the states logits() reads with 32-bit sums)
         std::vector<std::vector<int16_t>> p16;
@@ -150,17 +100,6 @@ inline std::vector<int64_t> unit_scores(bool avx2, const std::vector<int8_t>& em
             }
         }
         size_t c = 0;
-#ifdef SZ_LM_X86
-        if (avx2)
-            for (; c + 4 <= V_; c += 4) {  // (four rows, then every state: the rows stay in the cache)
-                const int8_t* w = emb_q.data() + c * E_;
-                for (size_t f = 0; f < fast.size(); ++f) {
-                    int32_t acc[4];
-                    dot4_avx2(w, E_, p16[f].data(), E, acc);
-                    for (size_t i = 0; i < 4; ++i) lg[fast[f] * V_ + c + i] = requant(acc[i], emb_m[c + i]) + bias[c + i];
-                }
-            }
-#endif
         for (; c < V_; ++c) {
             const int8_t* w = emb_q.data() + c * E_;
             for (size_t f = 0; f < fast.size(); ++f)
@@ -173,7 +112,7 @@ inline std::vector<int64_t> unit_scores(bool avx2, const std::vector<int8_t>& em
             for (size_t k = 0; k < V_; ++k) s += exp_table[static_cast<size_t>(std::min(top - d[k], EXP_RANGE))];
             out[b0 + b] = d[static_cast<size_t>(ids[b0 + b])] - top - log_q10(s, log_table);
         }
-    }
+    });
     return out;
 }
 

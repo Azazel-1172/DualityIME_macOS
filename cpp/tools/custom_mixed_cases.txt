@@ -1,4 +1,4 @@
-# e2e-args: -Dictionary cpp\tools\custom_mixed_dictionary.json
+# e2e-args: -Dictionary cpp/tools/custom_mixed_dictionary.json
 # 自訂詞彙 mixing English with Chinese (#13): typed to its start - letters and digits 1, Chinese characters 2,
 # 3 in all - Tab writes the rest of the word as it is in 自訂詞彙; keys compared, not what is shown
 PQC{TAB}{ENTER} => PQC技法的ABC功能

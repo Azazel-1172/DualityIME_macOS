@@ -1,0 +1,23 @@
+# e2e-args: -Dictionary cpp/tools/zhuyin_custom_dictionary.json
+# #104 自訂詞彙 of Chinese + 注音文 (the user 2026-11-29): read at once with a space, no pick - 很好ㄉ after 很好 only (好2 + space
+# alone stays a number), 我ㄏㄏ from cc + space, 好ㄅㄨㄚ from 1j8 + space, the rare 共ㄓ at once; without the space as ever;
+# picked back with ↓, the keys this once and 共ㄓ again after. One engine for all lines; the box is emptied before each line,
+# so no line reads the one before as context: ↓'s first is 共知 then (findings #358: 共之 only with the context kept).
+cp3cl32 {ENTER} => 很好ㄉ
+cl32 ji3{ENTER} => 好2 我
+ji3cc {ENTER} => 我ㄏㄏ
+ji3cc{ENTER} => 我cc
+cl31j8 {ENTER} => 好ㄅㄨㄚ
+ej/45 {ENTER} => 共ㄓ
+ej/45 {DOWN}1{ENTER} => 共知
+ej/45 {ENTER} => 共ㄓ
+# 注音 written for the whole word (你ㄋ: ㄋㄧˇㄋ, 醬ㄗ: ㄐㄧㄤˋㄗ - the user 2026-11-29); 醬 as written, not 將 (findings #332)
+su3s {ENTER} => 你ㄋ
+ru;4y {ENTER} => 醬ㄗ
+# the 注音 of 他 alone (ㄊㄚ) and a first-tone syllable with a space before its 注音文 (ㄒㄧ ㄚ - findings #348)
+w8 8 {ENTER} => 他ㄚ
+vu 8 {ENTER} => 西ㄚ
+# the whole word written with no space (ㄐㄧㄚㄚ: no such syllable, so 家 is ㄐㄧㄚ - findings #354); a pick before 醬ㄗ leaves 醬
+# to the word: its ㄗ deleted and 落 typed, 降落 (findings #347)
+ru8 8 {ENTER} => 家ㄚ
+su3ru;4y {HOME}{DOWN}2{END}{BACK}xji4{ENTER} => 妳降落

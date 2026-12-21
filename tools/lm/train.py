@@ -40,6 +40,11 @@ class CharLM(nn.Module):
         self.proj = nn.Linear(hidden, emb)
         self.bias = nn.Parameter(torch.zeros(vocab))
 
+    def features(self, x):
+        """What the output layer reads from the start of x (next/models.py TinyTransformer.features)."""
+        y, _ = self.rnn(self.emb(x))
+        return self.proj(y)
+
     def forward(self, x, h=None):
         y, h = self.rnn(self.emb(x), h)
         return self.proj(y) @ self.emb.weight.T + self.bias, h

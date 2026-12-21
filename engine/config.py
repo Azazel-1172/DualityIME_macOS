@@ -12,6 +12,10 @@ DEFAULTS = {
     "lm_context_len_max": 64,   # ...the same for max
     "punctuation": "half",      # "half": , . ?   "full": ，。？
     "space": "half",            # "half" or "full" (　) when typing a space on its own
+    "punct_follow": False,      # 標點跟著前面的字 (#112): a mark's width by the text before it, not "punctuation":
+    "punct_after_zh": "full",   # ...after Chinese (簡體 and 注音文 too)
+    "punct_after_en": "half",   # ...after English and digits (one joined to them on both sides: half always)
+    "punct_after_ja": "full",   # ...after Japanese (full: its own 、。？！)
     "full_width": False,        # 全形 mode (Shift+Space): letters, digits, marks, spaces all full width
     "ctrl_full_punct": True,    # Ctrl + a punctuation key types its full-width mark (Ctrl+, -> ，); on since 2026-11,
                                 # under a new name so that the ctrl_punct false every saved config.json has is left behind
@@ -23,6 +27,7 @@ DEFAULTS = {
     "remember_words": True,     # remember English words and e-mail addresses typed
     "forget_words": 0,          # bumped by the settings tool to clear the typing memory (全部清除)
     "forget_emails": 0,         # ...and this one too to clear the remembered e-mail addresses
+    "forget_list": [],          # 記憶清單 (#65): rows deleted in the settings, [{"id", "kind", "key", "value"}], applied once
     "import_memory": 0,         # bumped by the settings tool after it put import-memory.json next to user.json
     "lookup": True,             # 框選查詢: select text, tap Ctrl twice
     "lookup_size": "small",     # its window: "small", "medium", "large"
@@ -38,6 +43,17 @@ DEFAULTS = {
     "simplified": False,        # 簡體輸出 (#32): what is shown and sent in Simplified characters (chosen in Traditional)
     "simplified_hotkey": False,  # ...switched with simplified_key too (off: the key goes to the program)
     "simplified_key": "Ctrl+F1",
+    # 日文 (#36): off by default (nothing changes until it is turned on); the keys can be changed in the settings
+    "ja_enabled": False,        # 日文輸入: Ctrl+F2 switches between the Chinese and the Japanese modes
+    "ja_switch_key": "Ctrl+F2",  # 中文／日文切換
+    "ja_hira_key": "Ctrl+F6",   # 只打平假名 (until 自動判斷)
+    "ja_kata_key": "Ctrl+F7",   # 只打片假名
+    "ja_auto_key": "Ctrl+F8",   # 自動判斷 (the default)
+    "ja_fkeys": True,           # F6 / F7 / F8 turn the 文節 at the caret into hiragana / katakana / half-width katakana
+    "ja_space_convert": False,  # 純日文: Space lists the 文節's candidates (off: Space types a space)
+    "ja_predict": True,         # 預測提示 (plan 6)
+    "ja_lm": True,              # 長句選字加強 of the Japanese side: the model rescoring the conversion (plan 7)
+    "ja_lm_context": True,      # 參考剛送出的字 of the Japanese side: the Japanese just sent the model reads first (#89)
 }
 
 

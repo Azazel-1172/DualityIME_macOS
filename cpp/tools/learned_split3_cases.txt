@@ -1,0 +1,7 @@
+# e2e-args: -User cpp/tools/learned_split3_user.json
+# End-to-end checks of #99 E'' where a reading of three syllables is learned two ways (learned_split3_user.json: 再做 20
+# and 在做 1, 再做事 1 and 在做事 1): starting inside 現在 / 你在 of the run without the memory, both lose their own picks
+# and what they inherit of 再做 (findings #415, #421: with that left 現在做事 wrote 現再做事, 你在做事嗎 你再做事嗎)
+#   make e2e E2E=cpp/tools/learned_split3_cases.txt
+vu04y94yji4g4{ENTER} => 現在做事
+su3y94yji4g4a8 {ENTER} => 你在做事嗎

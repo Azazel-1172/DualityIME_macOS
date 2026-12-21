@@ -1,5 +1,5 @@
 # End-to-end checks of 字典裡沒有的兩字詞 (one engine for all lines, so what is picked carries over):
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\pair_cases.txt
+#   make e2e E2E=cpp/tools/pair_cases.txt
 # 繪 picked after 重 (重繪 is no word): half of 重繪
 y42u/4tj/6cjo4{DOWN}5{ENTER} => 自訂重繪
 # 會 picked on its own: 繪 and 會 picked once each, so 會 (the usual one) comes back

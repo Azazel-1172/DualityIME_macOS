@@ -1,8 +1,8 @@
 """Checks that the C++ engine gives exactly the same results as the Python one.
 
-    python tools/compare.py [count] [seed] [--tier plus|max <file>] [--jobs N] [--exe <sz_trace.exe>] [--cases N]
+    python tools/compare.py [count] [seed] [--tier plus|max <file>] [--jobs N] [--exe <sz_trace>] [--cases N]
 
-Types the same key scripts into both (tools/trace.py and cpp's sz_trace.exe):
+Types the same key scripts into both (tools/trace.py and cpp's sz_trace):
 hand-written cases plus `count` random ones (sentences from the dictionary,
 English words, punctuation, numbers, candidate picks, Tab, undo, Caps Lock,
 the symbol keyboard and random keys), and compares the state after every key.
@@ -12,20 +12,26 @@ as lm_plus.bin or lm_max.bin): the tier by its own name, so with its own paramet
 --lm-plus run of max's file compared plus's for 13 hours).
 --jobs: settings compared at once, each in a process of its own with its own temporary folder (the same cases, seed
 and checks; each setting starts from fresh files either way); default half the processors, at most one a setting.
---jobs 1 runs them one after another in this process. --exe: another build's sz_trace.exe for the C++ side.
---cases N: only the first N hand-written cases (a small sample before a run of hours: CLAUDE.md Workflow 2). (2026-11-21: plus and max made a setting take hours - max about
-7 - and one after another the 13 settings took 13-20 hours.) main() itself always runs them in turn: callers that set
-CONFIGS, CASES, TIER, DATA or EXE first keep what they set.
+--jobs 1 runs them one after another in this process. With --jobs each sz_trace's model may use half the processors
+shared by the settings at once (DUALITYIME_LM_THREADS, #59), one thread at least. --exe: another build's sz_trace
+for the C++ side.
+--cases N: a sample before a run of hours (CLAUDE.md Workflow 2): the first N hand-written cases and no random ones
+(a count above 0 with it stops: random cases are a long run, started through tools/longrun.py - 2026-11-25 `--cases 15`
+still ran 2000 random cases on 15 settings for 78 minutes). (2026-11-21: plus and max made a setting take hours - max
+about 7 - and one after another the 13 settings took 13-20 hours.) main() itself always runs them in turn: callers
+that set CONFIGS, CASES, TIER, DATA or EXE first keep what they set.
 Build the C++ side first: cpp\\build.cmd
 """
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,13 +41,184 @@ sys.stdout.reconfigure(encoding="utf-8")
 from engine.lexicon import Lexicon, load_english  # noqa: E402
 from engine.zhuyin import reading_to_keys  # noqa: E402
 
-EXE = os.path.join(ROOT, "cpp", "build", "x64-Release", "sz_trace.exe")
+EXE = os.path.join(ROOT, "macos", "build", "sz_trace")
 
 CASES = [
     # #60, first on a fresh state: 項 typed without its tone, settled after the swap of 因 was decided, picked (the
     # 10th): 因 back. Later cases teach 因該, and there it never swaps (#45). {RESET} after it: with 注音自動校正 off the
     # list does not open and Enter sends the text - its context must not reach the 接續前文選字 case next (#46)
-    "up e9 vu;g4ru042l354h3h42k7ru,6eji3{HOME}{RIGHT}{RIGHT}" + "{DOWN}" * 10 + "{ENTER}{RESET}",
+    # (照 typed before anything is sent: a setting with a zh_fragments.json hints 建 from it at once - the memories are read
+    # at start in both engines; {RESET}: the fresh state again)
+    "5l4{RESET}up e9 vu;g4ru042l354h3h42k7ru,6eji3{HOME}{RIGHT}{RIGHT}" + "{DOWN}" * 10 + "{ENTER}{RESET}",
+    # #53 (second to fifteenth: --cases 15 runs them): the caret before a mark, ↓ lists its row; a pick swaps it, a
+    # bracket's partner follows; at the end its row too (#96); a mark in no row (<, the symbol keyboard's ●) nothing; the swap
+    # stays through typing and Backspace; a mark typed right before a swapped one stays a mark (findings #108, full
+    # width), or before a pick from the replacement bar (#115); brackets pair by kind (#109); a mark with no row of its
+    # own lists every row holding it (#110, #113: … back to ……); each width lists its own width (? its half-width row, ( none,
+    # \ none either, findings #182: the user 2026-11-26). {RESET} after them: what they send is no context for
+    # the cases after
+    "su3{^^}{LEFT}{DOWN}2{LEFT}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}", "su3,cl3{LEFT}{UP}{ENTER}{ENTER}",
+    "su3{^,}{LEFT}{DOWN}{DOWN}{ENTER}{ENTER}", "su3,cl3{LEFT}{LEFT}{DOWN}2{ENTER}", "su3{^.}{LEFT}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}",
+    "ji3[su3cl3.]{HOME}{RIGHT}{DOWN}2{ENTER}", "su3{^[}cl3:){^]}{HOME}{RIGHT}{DOWN}2{ENTER}",
+    "su3{^[}cl3{LEFT}{LEFT}{DOWN}4{LEFT}{DOWN}2{ENTER}",
+    "su3{^[}cl3{^[}ji3{^]}{^]}{HOME}{RIGHT}{DOWN}2{ENTER}", "su3{^[}cl3{LEFT}{LEFT}{DOWN}3{ENTER}",
+    # (#96, the twelfth: at the end right after a mark, ↓ lists its row and the caret stays at the end - full and half
+    # width, after English, a bracket with its partner, the last of two marks, spaces after the mark looked past; a
+    # character or a space after one as before)
+    "su3{^,}{DOWN}{ESC}{ENTER}su3{^,}{DOWN}2cl3{ENTER}su3cl3?{DOWN}2{ENTER}ok?{DOWN}2{ENTER}"
+    "su3{^[}cl3{^?}{^]}{DOWN}2{ENTER}su3{^,}  {DOWN}2{BACK}{ENTER}su3cl3 {DOWN}2{ENTER}su3cl3{DOWN}{ESC}{ENTER}"
+    # (undo_commit: the last word's list, not the mark's, findings #234 - also after 簡體輸出 is toggled, #235 - and
+    # the mark's row stays through the toggle)
+    "su3cl3{^.}{ENTER}{UNDO}{SC}{SC}{ESC}su3cl3{^.}{DOWN}{SC}{SC}{ESC}tw.{DOWN}1{ENTER}"
+    # (#97: Tab right after an opening bracket closes it, the caret between; nested; half-width ( after English; with
+    # nothing typed Ctrl + a mark and a key with a Chinese mark stay, @ goes out)
+    "su3{^[}{TAB}cl3{ENTER}su3{^[}cl3{^{}{TAB}{ENTER}{^[}{TAB}5j4up {ENTER}print({TAB}{ENTER}[{TAB}{ENTER}"
+    "@{^,}{DOWN}2{ENTER}?{ENTER}"
+    # (findings #253-#255: Backspace right after Tab takes the closing bracket back; a pair inside the pair Tab closed;
+    # the closing bracket typed before Tab's moves past it)
+    "su3{^[}{TAB}{BACK}{BACK}{ENTER}{^[}{TAB}cl3{^{}{TAB}{ENTER}({TAB}){ENTER}{^[}{TAB}cl3{^]}su3{ENTER}"
+    # (#103: c. + space is 齁, alone and after Chinese; a word of one character in the personal dictionary under a
+    # reading the dictionary scores obscure makes it a syllable: 噘 ㄐㄩㄝ, alone and after English, findings #284;
+    # 注音自動校正 leaves it - 噘點 not 缺點, findings #288; initials with dots stay English, alone and right after a
+    # tone key - findings #361, #363)
+    "c. {ENTER}cl3c. {ENTER}rm, {ENTER}abcrm, {ENTER}rm, 2u03{ENTER}a.b.c. d{ENTER}a.b. {ENTER}ji3a.b.c. d{ENTER}"
+    # (findings #367: 人是, 事 picked, is 人事; #107 Ctrl+V while typing: one line at the caret - between the quotes typed
+    # one after another - several lines sending what is before the caret, Backspace in what was pasted, 120 characters
+    # (past MAX_RAW: the oldest part sent) and 501 (sent as lines are))
+    "bp6g4{DOWN}2{ENTER}1u3bj6gji \"\"{PASTE:我想打這樣}{ENTER}su3cl3{LEFT}{PASTE:a\\nb}{ENTER}su3cl3{PASTE:a\\nb}{ENTER}"
+    "su3{PASTE:abc}{BACK}{ENTER}su3cl3{PASTE:" + "x" * 120 + "}cl3{ENTER}su3cl3{LEFT}{PASTE:" + "y" * 501 + "}{ENTER}"
+    # (findings #370-#371: nothing pasted learned as English - user.json compared; the caret after the head sent)
+    "su3{PASTE:please ask the kubernetes admin at john.doe@example.com}{ENTER}su3{PASTE:please ask the kubernetes}{ENTER}"
+    "su3cl3{HOME}{PASTE:x\\ny}ji3{ENTER}su3cl3cl3cl3cl3{LEFT}{LEFT}{LEFT}{LEFT}{PASTE:a\\nb}j3{ENTER}"
+    # (findings #376: several lines go in as one cell - taken back, one Backspace takes it all; #377: config typed and
+    # .json pasted learns nothing)
+    "su3cl3{PASTE:a\\nb}{UNDO}{ESC}{BACK}{ENTER}su3config{PASTE:.json}{ENTER}su3config{PASTE:.json}{ENTER}"
+    # (#80: 2-4 characters sent twice come first in Tab's hint - 好辣, then 好 and Tab; a character picked away forgets
+    # them; a word picked once comes at once - the hint is in every key's line)
+    "cl3x84{ENTER}cl3x84{ENTER}cl3{TAB}{ENTER}cl3x84{DOWN}3{ENTER}cl3{ENTER}fm06xu4{HOME}{DOWN}2{ENTER}fm06{DOWN}1{ENTER}"
+    # (findings #378: gj picked as Chinese before 今天 forgets nothing after it; #379: 今天 + 晚 over a word matching 天;
+    # #380: 彎 + 抹角 not hinted, 拐彎 + 抹角 is - zh_fragments.json compared at the end)
+    "rup wu0 {ENTER}rup wu0 {ENTER}gj {HOME}{UP}{RIGHT}{RIGHT}{ENTER}{ENTER}gj rup wu0 {HOME}{DOWN}3{ENTER}"
+    "rup wu0 j03g;4{ENTER}rup wu0 j03g;4{ENTER}wu0 {DOWN}2{ENTER}{ENTER}rup wu0 {TAB}{ENTER}"
+    "ej93j0 ai4rul3{ENTER}ej93j0 ai4rul3{ENTER}j0 {DOWN}2{ENTER}{TAB}{ENTER}ej93j0 {TAB}{ENTER}"
+    # (#112, in the settings with 標點跟著前面的字 on: a mark after Chinese, English, digits, past a space; joined to
+    # English on both sides; at the start what was sent last, unknown after {CL}; a send taken back; 中日混打's side)
+    "su3?{ENTER}hello?{ENTER}3,{ENTER}su3 ?{ENTER}su3,{ENTER}su3,cl3{ENTER}a@b.com{ENTER}https://a.com/b{ENTER}1,000{ENTER}"
+    "hello, world{ENTER}hello{ENTER}?{ENTER}su3{ENTER}!{ENTER}?{ENTER}{CL}?{ENTER}hello{ENTER}su3{ENTER}{UNDO}{ESC}{ESC}"
+    "?{ENTER}watasiha,{ENTER}watasiha?{ENTER}su3[{ENTER}"
+    # (findings #388-#392: a closing bracket as its opening one, Tab's one stepped over; marks alone skipped; 注音文 picked and
+    # sent; main.c joined; the Japanese candidates of a mark; joined when the word after it was typed with its space, not
+    # when a space follows the mark: youtube.com + space was youtube。com with 英文後面全形)
+    "su3(hello){ENTER}su3({TAB}hello){ENTER}hello ({TAB}su3){ENTER}su3~?{ENTER}main.c{ENTER}"
+    "youtube.com {ENTER}hello.world {ENTER}https://x.com {ENTER}main.c {ENTER}done. {ENTER}ok, ji3{ENTER}"
+    "hello{ENTER}cl{DOWN}1?{ENTER}"
+    "watasiha.{DOWN}{ESC}{ENTER}"
+    # (#98: 是 picked in 測試 of 你當時測試可以的嗎 twice - kept with 時 and 可 - then typed again; 當時 sent, 測試可以 typed:
+    # 時 still its left neighbour; 你好 alone with 你郝 seeded in some settings)
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{ENTER}{ENTER}"
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{ENTER}{ENTER}su32; g6hk4g4dk3u32k7a8 {ENTER}"
+    "su32; g6{ENTER}hk4g4dk3u3{ENTER}{CL}hk4g4dk3u3{ENTER}su3cl3{ENTER}"
+    # (#98 E3, the user 2026-11-30: 試 picked back forgets 測是 there; 霆 of a name picked in two different neighbours
+    # stays there - 聽說陳冠廷來了 unchanged - and in a third makes 冠霆 a word everywhere)
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}"
+    "{ENTER}{ENTER}su32; g6hk4g4dk3u32k7a8 {ENTER}"
+    "ji35l3tp6ej04wu/6{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}6{ENTER}tp6ej04wu/6gji cl3{HOME}{RIGHT}{RIGHT}{DOWN}1{ENTER}"
+    "wu/ gji tp6ej04wu/6x96xk7{ENTER}fu/3jp4tp6ej04wu/6y94a87{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}3{ENTER}"
+    "wu/ gji tp6ej04wu/6x96xk7{ENTER}"
+    # (findings #399: 霆 picked away where it was picked once - that place forgotten with the word; #398: 測是 learned
+    # again, its right neighbour 可 picked - kept, and its memory: shown again after)
+    "ji35l3tp6ej04wu/6{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{ENTER}{ENTER}wu/ gji tp6ej04wu/6x96xk7{ENTER}"
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}"
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{ENTER}{ENTER}"
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}"
+    "su32; g6hk4g4dk3u32k7a8 {ENTER}"
+    # (findings #404: 可 picked beside it, then 試 picked back on it in the same input - forgotten all the same)
+    "su32; g6hk4g4dk3u32k7a8 {HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{ENTER}"
+    "{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}su32; g6hk4g4dk3u32k7a8 {ENTER}"
+    # (#99 E'', the user 2026-12-01: with 再做 4 and 在做 1 in the memory (SEEDED_USER: the seed_user setting) 正在做 and
+    # 我正在做 are not 政再做 / 我正再做; 我再做 and 再做 as learned; 沒前文 with 前文 learned one way only, also beside
+    # 再做／在做 in one run (findings #413: each word asked about its own reading); 你在做什麼 with 你再 learned (findings #412:
+    # it reaches 再做／在做 from the left), 你再說一次 as learned; 現在做事 with 現在做 learned (findings #414: it ends inside
+    # 做事); 不再做事, 我再做事 with 再做事 learned one way, starting there (findings #416: it keeps its bonus)
+    "5/4y94yji4{ENTER}ji35/4y94yji4{ENTER}ji3y94yji4{ENTER}y94yji4{ENTER}ao6fu06jp6{ENTER}"
+    "ao6fu06jp6y94yji4{ENTER}5/4y94yji4ao6fu06jp6{ENTER}"
+    "cl3 s84su3y94yji4gp6ai7{ENTER}su3y94yji4gp6ai7{ENTER}su3y94gji u h4{ENTER}vu04y94yji4g4{ENTER}ji3vu04y94yji4g4{ENTER}ji3y94yji4g4{ENTER}"
+    "1j4y94yji4g4{ENTER}"
+    # (#113, the user 2026-12-01: with 加 picked 5 times in the memory 家裡, 我在家裡 are not 加里; 加油 as before)
+    "ru8 xu3{ENTER}ji3y94ru8 xu3{ENTER}ru8 u.6{ENTER}"
+    # (findings #258, #259: a ] in English inside 「」, an inner 』 before 」; the same bracket again inside the pair)
+    "{^[}{TAB}a[1]{ENTER}{^[}{TAB}cl3{^{}su3]{ENTER}print({TAB}len({TAB}{ENTER}{^[}{TAB}{^[}{TAB}{ENTER}{RESET}",
+    "su3<{LEFT}{DOWN}{ENTER}", "su3`f{LEFT}{DOWN}{ENTER}?cl3{LEFT}{LEFT}{DOWN}2{ENTER}(\\{LEFT}{DOWN}2{ENTER}{ENTER}",
+    # (the fifteenth goes on after its {RESET} with 中日混打's keys, #36 - so --cases 15 types them; English in the other
+    # settings): a Japanese sentence, Chinese then Japanese, a mark after Japanese, a Japanese 文節 picked from ↓ then
+    # more typed, Backspace in it, a pending n sent; numbers and capitals as typed (findings #162, #169), also inside
+    # Japanese (#172), the caret inside a Japanese piece and mid-syllable (#164, #173), a pick kept when a long sentence
+    # sends its start (#165)
+    "su3{^,}{LEFT}{DOWN}2{END}cl3{BACK}{ENTER}{RESET}"
+    "kyouhaiitenki{ENTER}ji3rup wu0 fm4konbini{ENTER}kyou,{ENTER}kyou{^.}{DOWN}2{ENTER}{ENTER}"  # (#96 after Japanese)
+    "watasi[{TAB}kore]{ENTER}watasi[{TAB}kon]{ENTER}watasi[{TAB}kore3]{ENTER}watasi[{TAB}kor]{ENTER}"
+    "watasi[{TAB}Tokyo]{ENTER}watasi[{TAB}kore ]{ENTER}watasi[{TAB}iPhone]{ENTER}watasi[{TAB}kinouTokyo]{ENTER}"
+    "watasi[{TAB}korez[sorez]{ENTER}watasi[{TAB}kore{RIGHT}su3su3{LEFT}{LEFT}{LEFT}]{ENTER}"
+    "watasi[{TAB}kore{RIGHT}su3su3{LEFT}{LEFT}{DOWN}{DOWN}{ENTER}{END}{LEFT}{LEFT}{LEFT}]{ENTER}"
+    # (findings #272: at exactly MAX_RAW keys the ] taken back sends nothing)
+    + "ji3cl3" * 13 + "u4u4watasi[{TAB}kore{RIGHT}ji3ji3{LEFT}{DOWN}{DOWN}{ENTER}{END}{LEFT}{LEFT}{LEFT}]{ENTER}"
+    # (findings #273: the key that stays - z] is 』 - at the limit: the head goes out after it)
+    + "ji3cl3" * 13 + "u4u4atasi[{TAB}korez{RIGHT}ji3ji3{END}{LEFT}{LEFT}{LEFT}]{ENTER}"
+    "watasi[{TAB}{ENTER}"  # (#97 findings #246: [ right after romaji, Tab closes it)
+    # (findings #248-#250: a lone [ in 中日混打 takes no Tab; Ctrl + [ does; 標點記憶's 『 after Japanese was sent)
+    "[{TAB}kore{ENTER}su3[{TAB}kore{ENTER}{^[}{TAB}kore{ENTER}[{TAB}jazz{ENTER}kyou{ENTER}[{TAB}cl3{ENTER}"
+    "hasi{DOWN}{DOWN}{ENTER}wo{ENTER}"
+    "kyouk{BACK}{ENTER}kon{ENTER}ji33.5{ENTER}su32026-11-26{ENTER}Tokyo{ENTER}watasiha20sai{ENTER}3jini{ENTER}"
+    "a1,000{ENTER}kyouTokyo{ENTER}kyouhaiitenki{LEFT}x{ENTER}kyoukonn{LEFT}{LEFT}{DOWN}{ENTER}{ENTER}"
+    "kyouhaiitenki{HOME}{RIGHT}{RIGHT}{RIGHT}{RIGHT}x{ENTER}kyouhaiitenkin{LEFT}{LEFT}{ENTER}"
+    "ji3arigatou,{CTRL_BACK}{CTRL_BACK}{ENTER}"  # (#86: kana stops Ctrl+Backspace, then it is Backspace)
+    # (plan 7: the custom words - alone, inside a longer word, a reading the dictionary lacks - and 選字學習: 箸 picked
+    # for はし, typed again; picked back; undone)
+    "yui{ENTER}yuigon{ENTER}fatora{ENTER}hasi{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}hasi{ENTER}hasiwo{ENTER}"
+    "hasi{DOWN}{DOWN}{ENTER}{ENTER}hasi{ENTER}hasi{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}{UNDO}{ESC}hasi{ENTER}"
+    # (one reading, two custom words: ↓ lists both first, the one picked among them typed next; a pick in a sentence)
+    "uturu{DOWN}{DOWN}{ENTER}{ENTER}uturu{ENTER}hasiwowataru{ENTER}"
+    "ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3ji3"
+    "hasi{DOWN}{DOWN}{ENTER}su3cl3su3cl3{ENTER}"
+    # (plan 6: the Japanese hint taken with Tab, after Chinese and alone; a phrase sent twice predicted first - ja_phrases)
+    "ji3arig{TAB}{ENTER}tabe{TAB}{ENTER}yorosikune{ENTER}yorosikune{ENTER}yoro{TAB}{ENTER}"
+    "ji3tabe{TAB}{LEFT}{DOWN}{ENTER}{ENTER}ji3tabe{TAB}su3{LEFT}{LEFT}{DOWN}{ENTER}{ENTER}ji3tabe{TAB}k{DOWN}{ENTER}{ENTER}{RESET}",
+    # 符號鍵盤自訂 (#69, sixteenth to twentieth: --cases 20 runs them; the setting with custom_symbols types from
+    # SYMBOLS, the others from the built-in pages): a key, a page of one's own first, `` its ` key, Tab through the pages
+    # shown (數學 hidden), an empty key typing nothing, an emoji key whole, Enter at the arrows' cursor; a symbol picked
+    # with nothing typed held in the text being typed, swapped with ↓, Backspace taking one back (#82, Issue #11)
+    "`a{ENTER}", "`{TAB}a{TAB}{ENTER}", "``{ENTER}", "`{TAB}{TAB}{TAB}8{ENTER}",
+    "su3`s{ESC}`d{ENTER}`{DOWN}{RIGHT}{ENTER}{ENTER}{RESET}`,{LEFT}{DOWN}2{ENTER}{ENTER}`g`a{BACK}{ENTER}{RESET}"
+    # 標點記憶 (#83): 「 swapped for 『 and sent twice - Ctrl + [, [ and the keyboard's 「 then type 『, Ctrl + ] 』; picked
+    # back twice, 「 again; a pair swapped together counts once
+    "su3{^[}{LEFT}{DOWN}2{ENTER}{ENTER}su3{^[}cl3{^]}{HOME}{RIGHT}{DOWN}2{ENTER}{ENTER}su3{^[}cl3{^]}{ENTER}"
+    "su3[cl3]{ENTER}`g{ENTER}"
+    # (中日混打's Japanese side - Ctrl + a mark after romaji, swapped there, a mark after Japanese ending in ？ and one
+    # alone after it - neither holds nor learns, findings #186, #189; English in the other settings)
+    "watasiha{^[}{LEFT}{DOWN}2{ENTER}{ENTER}watasiha?{ENTER}{^[}watasisu3{ENTER}{^[}"
+    "su3{^[}{LEFT}{DOWN}2{ENTER}{ENTER}su3{^[}{LEFT}{DOWN}2{ENTER}{ENTER}su3{^[}{ENTER}{RESET}",
+    # 英文補字 (#40, twenty-first to twenty-sixth: --cases 26 runs them): a word past data/english.txt from
+    # english_complete.txt, right after Chinese (我accel), a prefix the everyday list answers, in capitals; a remembered
+    # word right after Chinese where the reading splits it (acc + ㄍㄠ: memory looked up only "el")
+    "accel{TAB}{ENTER}", "ji3accel{TAB}{ENTER}", "acc{TAB}{ENTER}", "Accelerat{TAB}{ENTER}",
+    "{CAPS}accel{CAPS}{TAB}{ENTER}", "ji3accelgor{ENTER}ji3accelgor{ENTER}ji3accel{TAB}{ENTER}{RESET}",
+    # 在 and 再 (#24, twenty-seventh to thirtieth: --cases 30 runs them; with 長句選字加強 each tier's rule): 再去看電影 with
+    # no text before it, 在 written right staying, 下輩子不一定能再遇見 (refine's 再 at the end), and a pick of 在 kept
+    "{CL}y94fm4d042u04u/3{ENTER}", "{CL}w8 y94vm,6vul42j6gj {ENTER}ji3y94ru8 d04gj {ENTER}",
+    "{CL}vu841o4y71j4u 2u/4s/6y94m4ru04{ENTER}", "{CL}y94fm4d042u04u/3{HOME}{DOWN}{DOWN}{ENTER}{ENTER}{RESET}",
+    # a digit key after an English word starting a syllable (#75, thirty-first to thirty-third: --cases 33 runs them):
+    # 用tab補 and 用google找; win10 的, iphone15 很貴, tab1, MP5k (a capital before: a code) stay English
+    "m/4tab1j3y4{ENTER}m/4google5l3{ENTER}", "win102k7{ENTER}iphone15cp3ejo4{ENTER}tab1{ENTER}",
+    "MP5k {ENTER}g3m/4tab12k7{ENTER}{RESET}",
+    # Ctrl+Backspace (#86, thirty-fourth: --cases 34 runs it): English back to the Chinese, words and spaces, a mark, unfinished zhuyin, the caret in the
+    # middle (the text after stays), a Chinese character before the caret (as Backspace), a pick before the cut kept,
+    # the symbol keyboard open (as Backspace), all of it English
+    "ji3ul4m/4python{CTRL_BACK}{ENTER}ji3m/4hello world{CTRL_BACK}{ENTER}cl3,python{CTRL_BACK}{ENTER}"
+    "ji3ul4gj{CTRL_BACK}{ENTER}t python su3cl3{LEFT}{LEFT}{CTRL_BACK}{ENTER}ji3ul4m/4{CTRL_BACK}{ENTER}"
+    "ji3ul4{LEFT}{DOWN}2{END}python{CTRL_BACK}{ENTER}ji3`{CTRL_BACK}{ENTER}python{CTRL_BACK}{CTRL_BACK}x{ENTER}"
+    # (a pick after the caret stays, also after a joined mark: findings #206)
+    "t python su3cl3{LEFT}{LEFT}{DOWN}2{END}{LEFT}{LEFT}{CTRL_BACK}{ENTER}"
+    "su3cl3{^,}su3cl3{LEFT}{LEFT}{DOWN}2{END}{LEFT}{LEFT}{CTRL_BACK}{ENTER}",
     # 接續前文選字 (#37): 我們先去吃飯 sent, then ㄗㄞˋ去看電影 read after it; after {CL} (the caret moved) and after
     # English at the buffer's start, without it; three sentences in a row; undo puts the context back
     "ji3ap7vu0 fm4t z04{ENTER}y94fm4d042u04u/3{ENTER}ji3ap7vu0 fm4t z04{ENTER}{CL}y94fm4d042u04u/3{ENTER}",
@@ -75,7 +252,7 @@ CASES = [
     "{CL}si3cl3{HOME}{UP}{RIGHT}{RIGHT}{RIGHT}{ENTER}{ENTER}sugatau,4au04{LEFT}{LEFT}{LEFT}{LEFT}{UP}{RIGHT}{RIGHT}{RIGHT}{ENTER}{LEFT}{ENTER}",
     # 簡體輸出 (#32; every setting types them, the last one in Simplified mode): 軟體's Mainland word picked twice
     # (then by itself), picked back; 位元組 shown as the shorter 字節, the caret over it and a key taken back;
-    # 光驅 (a Mainland word the dictionary lacks), 導出, 影片
+    # 光驅 (a Mainland word, in the dictionary too since #79), 導出, 影片
     "bj03wu3{DOWN}1{ENTER}bj03wu3{DOWN}1{ENTER}bj03wu3{ENTER}bj03wu3{DOWN}2{ENTER}bj03wu3{ENTER}",
     "jo4m06yj3{DOWN}1{LEFT}{RIGHT}{BACK}{ENTER}jo4m06yj3{DOWN}1{ENTER}",
     "ej; fm {ENTER}2l3tj {ENTER}u/3qu04{ENTER}",
@@ -161,6 +338,18 @@ CASES = [
     # (no punctuation key reordered before digits after English, but after Chinese; no tone put back right after English; a tone that
     # makes a word of the personal dictionary: 哲宇; ;e back as typed from the end of the list, twice)
     "no.2 ch.2 ji3.24{ENTER}v3.2 su3.2 {ENTER}you are 3.2 {ENTER}su5k1u0 ji35k1u0 {ENTER}5km3{ENTER}",
+    # (#61: a pick at a key next to the right one stays when more is typed - du3, which AUTOCORRECT's keys.json does not
+    # teach, 擬 picked, third whatever was learned: 我擬一個, 3.3.0 我禮儀個; a guess still leans on a syllable typed out
+    # of order (du3lc3 你好), on 校正記憶
+    # (si3, taught there: si3xi3 你裡) and on a key typed twice (謝謝你) - findings #76 #77, #80)
+    "ji3du3{DOWN}{DOWN}{DOWN}{ENTER}u6ek4{ENTER}du3lc3{ENTER}si3xi3{ENTER}vu,4vu,,4du3{ENTER}",
+    "ji3du3{DOWN}{ENTER}u6ek4{ENTER}",  # (#61: the guess picked as shown kept, 我你一個 - when 你 is first in the list)
+    # (findings #81-#83, #86, #87: 我你都; 814.2 as typed - 814 untaught by keys.json, digits out of order, 3.3.0 814都;
+    # du3;e 你剛; ;e du3 剛你)
+    "ji3du3.2 {ENTER}814.2 {ENTER}ji3814.2 {ENTER}du3;e {ENTER};e du3{ENTER}",
+    # (#62: a rare short word after English starts a word with one of the tones other: el + ㄒㄧㄥ 高興; Kung fu stays as
+    # it was, 七世 / 七是)
+    "Codex el vu/ {ENTER}Kung fu g4xl3q/6u.3{ENTER}",
     ("su3;e {HOME}{RIGHT}" + "{DOWN}" * 35 + "{ENTER}{ENTER}") * 2 + "su3;e {ENTER}",
     ("e;e; {HOME}" + "{DOWN}" * 36 + "{ENTER}{ENTER}") * 2 + "e;e; {ENTER}",  # (e; back as typed, last of 36, twice)
     # 匹配 typed ㄆㄧ ㄆㄟˋ (ㄆㄧˇ in the dictionary): 注音自動校正 leaves ㄆㄟˋ (not 批判); 匹 picked: 匹配 learned
@@ -239,9 +428,13 @@ CASES = [
     "{CAPS}usb{CAPS} ", "`1", "`{TAB}{DOWN}{ENTER}", "~", "su3~cl3", "{FW}~{FW}", "y4u.6{ENTER}vu04vu;4{ENTER}ji3y4u.6{ENTER}", "su3{LEFT}{DOWN}2", "su3cl3{HOME}{DOWN}{DOWN}{ENTER}",
     "up {UNDO}", "up {DOWN}1", "look up ", "ssu3", "us3", "su3{BACK}", "su3cl3{BACK}{BACK}", "{#1}{#2}",
     "su3{#5}", "1", "1{DOWN}1", "Python寫", "su3 cl3!", "a\"b", "{FW}abc {FW}", "su3[", "{LB}", "you are 18",
-    "ji3 m/4 google n. vu04", "ru,4ru,4", "5j/ ej/4 5j/ ej/4 ", "su3{DOWN}{PGDN}{PGUP}{DOWN}{DOWN} ",
+    "ji3 m/4 google n. vu04", "ru,4ru,4", "5j/ ej/4 5j/ ej/4 ", "su3{DOWN}{PGDN}{PGUP}{DOWN}{DOWN}{ENTER}",
     "0 5j; pime103", "0 5j; pime103{LEFT}{DOWN}2", "0 5j; pime103{LEFT}{LEFT}{LEFT}{RIGHT}{RIGHT}{DOWN}1",
-    "room104{LEFT}{DOWN}1", "m/4pime{#1}{#0}{#3}{DOWN}1", "m/4hello{DOWN}", "m/4pime103{DOWN}2{DOWN}1{DOWN}2{DOWN}{ESC}", "look up {DOWN}2{DOWN}1", "m/4pime103{DOWN}{PGDN}{DOWN}{DOWN}{DOWN} {LEFT}{LEFT}{DOWN}{ESC}{END}{DOWN}2{DOWN}",
+    "room104{LEFT}{DOWN}1", "m/4pime{#1}{#0}{#3}{DOWN}1", "m/4hello{DOWN}", "m/4pime103{DOWN}2{DOWN}1{DOWN}2{DOWN}{ESC}", "look up {DOWN}2{DOWN}1", "m/4pime103{DOWN}{PGDN}{DOWN}{DOWN}{DOWN}{ENTER}{LEFT}{LEFT}{DOWN}{ESC}{END}{DOWN}2{DOWN}",
+    # (#68: Space picks nothing in the list, the grid or the bar; Esc takes back one box: the grid, then the list, then
+    # the text; 快速填入 back to the symbol keyboard)
+    "su3{DOWN}{DOWN} {ENTER}", "g4{DOWN}{RIGHT}{RIGHT} {ESC}{ESC}{ESC}", "ji3cl3{LEFT}{UP} {ESC}{ENTER}",
+    "ji3` {ESC}q{ENTER}",
     "m/4pime103{DOWN}{PGDN}4", "m/4pime103{DOWN}{PGDN}4{LEFT}{LEFT}{DOWN}2", "m/4pime103{DOWN}{PGDN}4{DOWN}2{ENTER}",
     "m/4pime103{DOWN}2{DOWN}{PGDN}4{LEFT}{LEFT}{DOWN}2{DOWN}{PGDN}4",
     "m/4pime103{DOWN}2{LEFT}{LEFT}{DOWN}1", "m/4pime103{DOWN}2{LEFT}{BACK}", "m/4pime103{HOME}{DEL}a{RIGHT}{RIGHT}b",
@@ -404,6 +597,82 @@ CASES = [
     "u.4gpu,4{LEFT}{LEFT}{LEFT}{UP}{ENTER}{END}au04{LEFT}{UP}{RIGHT}{ENTER}{ENTER}"
     # (...only a character written alone there: 咖 of 咖哩 is no ㄍㄚ alone, a pick for ㄌㄧˇ brings 嘎 back, no zhuyin)
     "u.4gpe8 {LEFT}{LEFT}{LEFT}{UP}{ENTER}{END}xu3{DOWN}{RIGHT}{ENTER}{ENTER}",
+    # (#105) a pick joining characters on their own into a word of the dictionary is learned (選｜自, 字 picked: 選字 from
+    # then on; 自 picked back once: what is written without it, forgotten at once); any length (定影業, 液 picked: 定影液);
+    # a half pick still kept is renewed when sent as the memory had it
+    "vm03y4{LEFT}{DOWN}2{ENTER}vm03y4{ENTER}vm03y4{LEFT}{DOWN}2{ENTER}vm03y4{ENTER}"
+    "2u/4u/3u,4{LEFT}{DOWN}5{ENTER}2u/4u/3u,4{ENTER}1j3y4{LEFT}{DOWN}2{ENTER}1j3y4{ENTER}",
+    # (#104) ㄉ picked right after 好 is learned with it (好ㄉ under ㄏㄠˇ-~ㄉ): 好2 + space reads as 好ㄉ from then on, 好2
+    # without the space as ever; ↓ there picks the 2 back and forgets it; 2 + space offers ㄉ with ↓, and 2 alone does once ㄉ
+    # was picked before; from the bar after a space the space goes with it; letters (好x + space: 好ㄌ) and punctuation keys
+    # (好, + space: 好ㄝ) the same; a rare one (ㄓ, 好5 + space read as 之) after three picks
+    "cl32{DOWN}5cl32{ENTER}cl32 {ENTER}cl32 {DOWN}1{ENTER}cl32 {ENTER}2 {DOWN}12{DOWN}1"
+    "cl32 {LEFT}{UP}{ENTER}{ENTER}cl32 {ENTER}2 {LEFT}{LEFT}{UP}{ENTER}{ENTER}"
+    "cl3x{DOWN}5cl3x {ENTER}cl3x{ENTER}cl3x {DOWN}1{ENTER}cl3a {DOWN}1cl3a {ENTER}"
+    "cl3,{LEFT}{UP}{ENTER}{ENTER}cl3, {ENTER}cl3, {DOWN}1{ENTER}"
+    "cl35 {LEFT}{UP}{ENTER}{ENTER}cl35 {ENTER}cl35 {LEFT}{UP}{ENTER}{ENTER}cl35 {LEFT}{UP}{ENTER}{ENTER}cl35 {ENTER}"
+    "cl35 {DOWN}1{ENTER}cl35 {ENTER}",
+    # (#104 findings #327 #328 #329: ↓ ㄉ at the end of 好2 我好2 learns once the 好2 before it went out as shown; picked
+    # back, the 好ㄉ before it stays and it is forgotten when sent - not if deleted first or left with Esc; 好ㄚ learned, a
+    # character picked for 我 stays when the 好ㄚ after it goes back, and the bar's label on it is what the pick gives)
+    "cl32 ji3cl32{DOWN}5cl32 ji3cl32 {DOWN}1{ENTER}cl32 {ENTER}cl32{DOWN}5cl32 {DOWN}1{BACK}{BACK}{ENTER}"
+    "cl32 {DOWN}1{ESC}{ESC}cl32 {ENTER}cl38{DOWN}5cl38 ji3{DOWN}2cl38 {DOWN}1{ENTER}cl38{DOWN}5cl38 ji3{LEFT}{LEFT}{UP}"
+    "{ENTER}{ENTER}cl38 {ENTER}",
+    # (#104 自訂詞彙: 很好ㄉ after 很好 only, 我ㄏㄏ from cc + space, the rare 共ㄓ at once; picked back, the keys this once)
+    "cp3cl32 {ENTER}cl32 {ENTER}ji3cc {ENTER}ji3cc{ENTER}ej/45 {ENTER}ej/45 {DOWN}1{ENTER}ej/45 {ENTER}cp3cl32 {LEFT}{UP}{ENTER}{ENTER}cp3cl32 ji3cc ej/45 {ENTER}",
+    # (#104 findings #331 #332: typed before a learned 好ㄉ it reads on (好好ㄉ) and stays learned; 個人詞庫's 醬ㄗ writes 醬)
+    "cl32{DOWN}5cl32 {LEFT}cl3{ENTER}cl32 {ENTER}ru;4y {ENTER}ru;4{ENTER}",
+    # (#97, the user 2026-11-29: a closing key right after its opening bracket - the caret between, the closing key again
+    # past it; "" too; nested; Backspace right after takes it back; not right after as ever; from the symbol keyboard)
+    "cl3[]ji3]{ENTER}cl3(){ENTER}cl3\"\"ji3\"{ENTER}cl3[[]]]{ENTER}cl3[]{BACK}{ENTER}cl3[ji3]{ENTER}cl3`g`hji3{ENTER}cl3`t`y{ENTER}",
+    # (#97 findings #334 #335 #341 and Backspace between a pair (the user 2026-11-29): \"\" after romaji (中日混打),
+    # [] then [ ] inside, (len( Tab edited then ) ), Backspace in an empty pair and on an inner opener)
+    "\"\"kore\"{ENTER}watasi\"\"kore\"{ENTER}cl3[][]ji3{ENTER}cl3(len({TAB}x{BACK}));{ENTER}cl3[]{BACK}{ENTER}cl3[][{BACK}{BACK}{ENTER}",
+    # (#104 findings #336 #340 and 注音 written for the whole word: 醬ㄗ's 醬 goes with the word deleted, stays with a pick;
+    # AMI新功能 (AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ) by Tab, 你ㄋ (ㄋㄧˇㄋ) read at once)
+    "ru;4y {BACK}xji4{ENTER}ru;4y {DOWN}1{ENTER}AMI{TAB}{ENTER}su3s {ENTER}",
+    # (#97 findings #346 #350: Backspace in an empty pair after romaji (中日混打) takes only the pair - nothing typed in it,
+    # a key typed and deleted, a key left -, and with the symbol keyboard kept open (符號鍵盤選完不關))
+    "watasi[{TAB}{BACK}{ENTER}watasi[{TAB}k{BACK}{BACK}{ENTER}watasi[{TAB}kore{BACK}{ENTER}kore watasi[{TAB}{BACK}{ENTER}cl3`gh{BACK}{ESC}{ENTER}",
+    # (findings #339 #349 #347 #348: 「→『 remembered, then the ] key before Ctrl+]'s 」 after 我 (中日混打); a pick before
+    # 醬ㄗ leaves 醬 to the word - 落 typed for its ㄗ: 降落; 他ㄚ written ㄊㄚ and 西ㄚ written ㄒㄧ ㄚ read at once)
+    "su3{^[}{LEFT}{DOWN}2{ENTER}su3{^[}{LEFT}{DOWN}2{ENTER}kore{^]}{LEFT}ji3]{ENTER}su3ru;4y {HOME}{DOWN}2{END}{BACK}xji4{ENTER}w8 8 {ENTER}vu 8 {ENTER}ru8 8 {ENTER}",
+    # (#108: a run of one syllable set apart by spaces or marks counts a pick in full once picked STRONG_PICKS times
+    # (findings #362) - 唉 picked 5 times where 埃 is shown (a pick of what is shown counts nothing: findings #365), then
+    # 唉 恨拳頭, 唉,恨, 恨拳頭 唉 and 唉 OK (English at the edge); (唉) alone, 埃 OK 我 (Chinese beyond the English) and
+    # 埃OK (English right after it) as without it; {RESET}: the picks stay here)
+    "9  cp4{HOME}{DOWN}4{ENTER}" + "9  cp4{HOME}{DOWN}1{ENTER}" * 4 + "9  cp4fm06w.6{ENTER}9 ,cp4{ENTER}(9 ){ENTER}"
+    "cp4fm06w.6 9 {ENTER}9  OK{ENTER}9  OK ji3{ENTER}9 OK{ENTER}{RESET}",
+    # (#104 findings #427 #428: 標點記憶 ，→、 then 好ㄝ learned and Japanese sent (中日混打) - the , after 好 is on the Chinese
+    # side, so ↓ on 好, + space offers 、 where 標點跟著前面的字 makes it ， (the last 中日混打 setting) and the pick gives
+    # what it offers, not the key as typed, sent as remembered (標點記憶 used today); #429: picked back then swapped from
+    # its row, one pick from its default; #430: a character typed before a mark swapped from its row leaves 好ㄝ learned;
+    # then ， picked twice)
+    "su3{^,}{LEFT}{DOWN}2{ENTER}su3{^,}{LEFT}{DOWN}2{ENTER}cl3,{LEFT}{UP}{ENTER}{ENTER}watasi{ENTER}cl3, {DOWN}1{ENTER}"
+    "cl3,{LEFT}{UP}{ENTER}{ENTER}cl3, {DOWN}1{DOWN}2{ENTER}cl3,{LEFT}{UP}{ENTER}{ENTER}ji3, {DOWN}2{LEFT}{LEFT}cl3{ENTER}"
+    "cl3, {ENTER}su3{^,}{LEFT}{DOWN}2{ENTER}su3{^,}{LEFT}{DOWN}2{ENTER}",
+    # (#115: a key next to one of a syllable's pressed with it - 注音自動校正 on: 你好 before or after the c of ㄏ and inside
+    # the syllable, 我x老師 kept as typed (the gate of 2026-12-03: 我好 and 我老 no word), a digit (有4個), a space and English left as typed, nothing beside it; ↓ on it
+    # and a pick, Backspace into it; with the setting off, as typed)
+    "su3xcl3{ENTER}su3cxl3{ENTER}su3ckl3{ENTER}ji3xcl3g {ENTER}u.34ek7{ENTER}su34cl3{ENTER}su3 cl3{ENTER}"
+    "su3xcl3 excel{ENTER}xcl3{ENTER}su3xcl3{DOWN}{DOWN}{ENTER}su3xcl3{LEFT}{BACK}{ENTER}ji3xcl3g {LEFT}{DOWN}2{ENTER}"
+    # (findings #438 before the gate of 2026-12-03: 看a片 put back as typed twice, then typed again - since the gate 看a片
+    # is not guessed, so these keys type it as typed; the put-back path is 大x海's, below)
+    "d04aqu04{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}"
+    "d04aqu04{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}d04aqu04{ENTER}",
+    # (#115 findings #440: 郝 picked on xcl3 - nothing picked before it, so 郝 is second in ↓ - then g + space: 你郝師)
+    "su3xcl3{DOWN}{DOWN}{ENTER}g {ENTER}",
+    # (#115 the gate the user chose 2026-12-03: 大x海 eaten, letters typed on purpose kept, nothing right after English,
+    # no reading out of order - findings #439, #443; 大x海 put back as typed twice, findings #438)
+    "284xc93{ENTER}d04aqu04{ENTER}ji3g4bvu/6{ENTER}cp3qw06{ENTER}ji3lpsu3{ENTER}ji3pasu3{ENTER}ji3olsu3{ENTER}"
+    "d04d04w8 2k7alexaq96au/6{ENTER}",
+    # (#115 round five: a key next to the right one before a key left out - 我g學, and 我ai學 whose aiv reads ㄇㄛ - not
+    # guessed; English typed on before a Type I; 大x海 put back as typed twice then typed again, findings #438)
+    "ji3gvm,6{ENTER}ji3aivm,6{ENTER}m/4aivm,6{ENTER}ji3apvm,6{ENTER}ji3si3ckl3{ENTER}testckl3su3cl3{ENTER}"
+    "284xc93{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}284xc93{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}{ENTER}284xc93{ENTER}",
+    # (#115 c_en, the user's choice 2026-12-03: two letters in the English list before a syllable never guessed -
+    # 我uil4, 我apl6; others only with a word - 我ai以 stays; uppercase letters too)
+    "ji3uil4{ENTER}ji3apl6{ENTER}ji3aiu3{ENTER}ji3aiu4{ENTER}ji3UIl4{ENTER}ji3apl6xu4{ENTER}",
 ]
 
 PUNCT = list(",.;?!:\"'[]()<>-_=+/\\|@#$%^&*")
@@ -438,7 +707,7 @@ def random_case(rng, pool, english):
             parts.append(rng.choice(["{DOWN}", "{DOWN}{DOWN}", "{UP}"]) + rng.choice(["1", "2", "3", " ", "{ENTER}",
                                                                                  "{ESC}", "{RIGHT}2", "{PGDN}1"]))
         elif r < 0.89:
-            parts.append(rng.choice(["{TAB}", "{RIGHT}", "{LEFT}", "{HOME}", "{END}", "{BACK}", "{STAB}", "{DEL}",
+            parts.append(rng.choice(["{TAB}", "{RIGHT}", "{LEFT}", "{HOME}", "{END}", "{BACK}", "{STAB}", "{DEL}", "{CTRL_BACK}",
                                      "{LEFT}{UP}{ENTER}", "{LEFT}{UP}{RIGHT}{ENTER}", "{UP}{RIGHT}{ENTER}", "{UP}{RIGHT}{RIGHT}{RIGHT} ", "{LEFT}{LEFT}{UP}{RIGHT}{RIGHT} "]))
         elif r < 0.91:
             parts.append(rng.choice(["{ENTER}{UNDO}", "{ENTER}", "{ESC}", "{CAPS}", "{FW}", "{RESET}",
@@ -466,11 +735,28 @@ CONFIGS = [
                                   # alone with full-width marks and spaces: keys after an open keyboard are symbols)
     {"autocorrect": True},  # 注音自動校正
     {"long_sentence": False},  # 長句選字加強 off ({} above: on, the default)
-    {"long_sentence": False, "autocorrect": True},  # 注音自動校正 with the dictionary alone (#60: a pick undoing a swap)
+    {"long_sentence": False, "autocorrect": True,  # 注音自動校正 with the dictionary alone (#60: a pick undoing a swap)
+     "punct_follow": True},  # (標點跟著前面的字, #112: its widths as they come - full after Chinese, half after English)
     {"cand_keys": "1234qweras", "cand_layout": "grid",  # other candidate keys, a grid (#23)
-     "no_quick_fill": True},  # (not a setting: no quick_fill.json, so 快速填入 lists its samples, #33)
+     "no_quick_fill": True,  # (not a setting: no quick_fill.json, so 快速填入 lists its samples, #33)
+     "custom_symbols": True},  # (not a setting: SYMBOLS as symbols.json, 符號鍵盤自訂 #69)
     {"simplified": True},  # 簡體輸出 (#32): shown and sent in Simplified characters, its memory in user_simplified.json
-    {"lm_context": False},  # 接續前文選字 off ({} above: on, the default; #37)
+    {"seed_user": 1,  # (not a setting: SEEDED_USER as user.json before typing) 記憶清單 (#65): rows deleted while the
+     "autocorrect": True,  # engine was off go when it starts - each kind once; typing after shows them gone
+     "forget_list": [{"id": 1, "kind": "pick", "key": "ㄋㄧˇ", "value": "妳"},
+                     {"id": 2, "kind": "word", "key": "python", "value": ""},
+                     {"id": 3, "kind": "email", "key": "a@example.com", "value": ""},
+                     {"id": 4, "kind": "correction", "key": "si3", "value": "ㄋㄧˇ"},
+                     {"id": 5, "kind": "english", "key": "mp3", "value": ""},
+                     {"id": 6, "kind": "bogus", "key": "x", "value": ""},
+                     {"id": 7, "kind": "ja_pick", "key": "はし", "value": "箸"},  # (ja_pick: #36 plan 7)
+                     {"id": 8, "kind": "zh_fragment", "key": "ㄏㄠˇ-ㄌㄚˋ", "value": "好辣"},  # (#80)
+                     {"id": 9, "kind": "context", "key": "ㄘㄜˋ-ㄕˋ|時可", "value": "測是"}, "garbage"]},  # (#98)
+    {"lm_context": False,  # 接續前文選字 off ({} above: on, the default; #37)
+     "punct_follow": True, "punct_after_zh": "half", "punct_after_en": "full"},  # (#112 the other way round: a@b.com stays)
+    {"ja_mixed": True},  # (not a setting: 中日混打, #36 - the letters read as romaji and shown as Japanese)
+    {"ja_mixed": True, "ja_lm": False},  # (...with the Japanese 長句選字加強 off: no rescoring, #36 plan 7)
+    {"ja_mixed": True, "ja_lm_context": False, "punct_follow": True, "punct_after_ja": "half"},  # (...and its 參考剛送出的字 off: no Japanese sent before, #89)  # (#112: 、。？！ as , . ? !)
     # 選字模型 (#41), each tier twice (the spec: its default and 接續前文選字 off); its default here reads 64 characters,
     # plus with 注音自動校正 on too, so the order check reads 64 as well (a tier without its file uses light's model)
     {"lm_model": "plus", "lm_context_len_plus": 64, "autocorrect": True},
@@ -480,14 +766,20 @@ CONFIGS = [
 ]
 DICTIONARY = {
     "words": [["華碩", "ㄏㄨㄚˊ ㄕㄨㄛˋ"], ["史芸", "ㄕˇㄩㄣˊ"], ["好", "ㄏㄠˇ"], ["ㄎㄎ", ""], ["Kazuma", ""],
+              ["很好ㄉ", "ㄏㄣˇ ㄏㄠˇ"], ["我ㄏㄏ", "ㄨㄛˇ"], ["共ㄓ", "ㄍㄨㄥˋ"], ["醬ㄗ", "ㄐㄧㄤˋ"],  # (#104: Chinese + 注音文)
+              ["AMI新功能", "AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ"], ["你ㄋ", "ㄋㄧˇㄋ"],  # (#104: 注音 written for the whole word)
+              ["他ㄚ", "ㄊㄚ"], ["西ㄚ", "ㄒㄧ ㄚ"],  # (#104 findings #348: of 他 alone; a first-tone syllable, a space)
+              ["家ㄚ", "ㄐㄧㄚㄚ"],  # (findings #354: the whole word with no space - no syllable ㄐㄧㄚㄚ, so 家 is ㄐㄧㄚ)
               ["哲宇", "ㄓㄜˊ ㄩˇ"], ["蹦", "ㄅㄧㄤˋ"], ["電餅", "ㄉㄧㄢˋ ㄅㄧㄤˇ"], ["掰", "ㄅㄞ˙"],
               ["呆呆", "ㄉㄞ ㄉㄞ˙"], ["餅噹", "ㄅㄧㄤˇ ㄉㄤ"], ["大餅店", "ㄉㄚˋ ㄅㄧㄤˇ ㄉㄧㄢˋ"], ["電講", "ㄉㄧㄢˋ ㄍㄧㄤˇ"],
               ["PQC技法的ABC功能", "ㄐㄧˋ ㄈㄚˇ ㄉㄜ˙ ㄍㄨㄥ ㄋㄥˊ"], ["PQC功能", "ㄍㄨㄥ ㄋㄥˊ"], ["AI功能", "ㄍㄨㄥ ㄋㄥˊ"],
               ["阿Q精神", "ㄚ ㄐㄧㄥ ㄕㄣˊ"], ["5G手機", "ㄕㄡˇ ㄐㄧ"], ["大谷翔平", "ㄉㄚˋ ㄍㄨˇ ㄒㄧㄤˊ ㄆㄧㄥˊ"],
               ["New York披薩", "ㄆㄧ ㄙㄚˋ"], ["iPhone15", ""], ["拍胸脯保證", "ㄆㄞ ㄒㄩㄥ ㄆㄨˇ ㄅㄠˇ ㄓㄥˋ"],
-              ["陳㐀", "ㄔㄣˊ ？"], ["我們㐀", "ㄨㄛˇ ㄇㄣ˙ ？"]],  # (框選查詢 writes ？ for a character it has no reading of)
+              ["陳㐀", "ㄔㄣˊ ？"], ["我們㐀", "ㄨㄛˇ ㄇㄣ˙ ？"],  # (框選查詢 writes ？ for a character it has no reading of)
+              ["噘", "ㄐㄩㄝ"]],  # (#103: a reading the dictionary scores below the personal dictionary's, findings #284)
     "shortcuts": [["addr", "台北市信義區"], ["sig", "祝 順心"], ["cl3", "你好嗎"], ["台灣", "Taiwan"], ["KFC", "肯德基"],
-                  ["zqx", "先回家洗澡"]],  # (zqx: 接續前文選字 reads a 映射詞彙 sent, #37)
+                  ["zqx", "先回家洗澡"], ["tw.", "台灣"]],  # (zqx: 接續前文選字 reads a 映射詞彙 sent, #37; tw.: a
+    # code ending in a mark comes before the mark's row at the end, findings #236)
 }
 
 # 快速填入 (quick_fill.json, #21): ` then Space lists them
@@ -496,9 +788,10 @@ QUICK_FILL = {"format": 1, "items": [["sample@example.com", "email"], ["王小�
 
 # 校正記憶 and 代碼記憶 (keys.json), for every setting: si3 is 你, 817 and qu0  as typed (注音自動校正 on);
 # mp3 English (on or off); an "eten" part is read by neither and dropped
+# (used 10 days before the tools' day 20000: under FORGET_DAYS, so they count as ever, and #78 renews what is used)
 AUTOCORRECT = {"format": 1, "standard": {"picks": {"si3": {"ㄋㄧˇ": 3}, "817": {"": 2}, "qu0 ": {"": 2}, "mp3": {"en": 2}},
-                                         "used": {"si3": {"ㄋㄧˇ": 20000}, "817": {"": 20000}, "qu0 ": {"": 20000},
-                                                  "mp3": {"en": 20000}}},
+                                         "used": {"si3": {"ㄋㄧˇ": 19990}, "817": {"": 19990}, "qu0 ": {"": 19990},
+                                                  "mp3": {"en": 19990}}},
                "eten": {"picks": {"cl3": {"": 5}}, "used": {"cl3": {"": 20000}}}}
 
 # (字 and 像 written for good: repick may not put them into 自由, 現象 - variant_is_written, VARIANT_PAIR)
@@ -511,11 +804,107 @@ IMPORTED = {"phrases": {"ㄊㄞˊ-ㄨㄢ": {"臺灣": 30}, "ㄋㄧˇ-ㄏㄠˇ": 
             # 簡體輸出's own memory (#32): merged into user_simplified.json (compared below)
             "simplified": {"format": 1, "phrases": {"ㄖㄨㄢˇ-ㄊㄧˇ": {"軟體": 2}},
                            "used": {"phrases": {"ㄖㄨㄢˇ-ㄊㄧˇ": {"軟體": 20000}}},
-                           "replacements": {"影片": {"視頻": 3}}, "replacements_used": {"影片": {"視頻": 20000}}}}
+                           "replacements": {"影片": {"視頻": 3}}, "replacements_used": {"影片": {"視頻": 20000}}},
+            # 日文選字學習 (findings #210): はし picked later in the backup (箸 replaces 橋 here), かえる later here (帰る stays)
+            "ja_picks": {"format": 1, "picks": {"はし": {"箸": 1}, "かえる": {"変える": 1}},
+                         "used": {"はし": {"箸": 19995}, "かえる": {"変える": 19990}}},
+            # #80's fragments (findings #386): 好辣 counted more in the backup, 神經 only there
+            "zh_fragments": {"format": 1, "picks": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 4}, "ㄕㄣˊ-ㄐㄧㄥ": {"神經": 2}},
+                             "used": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 19990}, "ㄕㄣˊ-ㄐㄧㄥ": {"神經": 19998}}},
+            # #98's spellings with their neighbours: 測是 counted more in the backup, 去試 only there
+            "context": {"format": 1, "picks": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 4}, "ㄑㄩˋ-ㄕˋ|^一": {"去試": 2}},
+                        "used": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 19990}, "ㄑㄩˋ-ㄕˋ|^一": {"去試": 19998}}}}
+# (...and what this computer had picked, the import_memory setting's ja_picks.json)
+JA_PICKS_HERE = {"format": 1, "picks": {"はし": {"橋": 1}, "かえる": {"帰る": 1}},
+                 "used": {"はし": {"橋": 19990}, "かえる": {"帰る": 19995}}}
+# #80's fragments for the forget_list setting (its row deletes 好辣: 好 hints 像 again) and the import_memory one (the
+# backup's merged in) - findings #386: the C++ engine's two ways compared through the file
+ZH_FRAGMENTS_HERE = {"format": 1, "picks": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 3}, "ㄓㄠˋ-ㄐㄧㄢˋ-ㄧˋ": {"照建議": 2}},
+                     "used": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 19995}, "ㄓㄠˋ-ㄐㄧㄢˋ-ㄧˋ": {"照建議": 19999}}}
+# #98's spellings with their neighbours, for the same settings and the lm_context one (findings #397: read at start)
+CONTEXT_HERE = {"format": 1, "picks": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 2}, "ㄋㄧˇ-ㄏㄠˇ|^$": {"你郝": 3}},
+                "used": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 19998}, "ㄋㄧˇ-ㄏㄠˇ|^$": {"你郝": 19999}}}
+
+
+# 記憶清單 (#65): the memory the forget_list setting deletes from (user.json; keys.json is AUTOCORRECT as always)
+# 標點記憶 (#83) for every setting: 「 types 『 from the start, whatever the hand cases swap (fifty picks: their swaps back
+# do not undo it), so 中日混打's Japanese side - where it must not hold, findings #186, #189, #191 - is compared with it on;
+# used 10 days before the tools' day: renewed when used (#78)
+PUNCT_MEMORY = {"format": 1, "picks": {"「": {"『": 50}}, "used": {"「": {"『": 19990}}}
+# 日文自訂詞彙 (#36 plan 7) for every setting: ゆい typed alone is 優衣, ふぁとら (no such reading in the dictionary) 華寅
+JA_WORDS = {"format": 1, "words": [["優衣", "ゆい"], ["華寅", "ふぁとら"], ["写る", "うつる"], ["鬱る", "うつる"]]}  # (one reading, two words: 鬱る far down the dictionary's list)
+
+SEEDED_USER = {"phrases": {"ㄋㄧˇ": {"妳": 10}, "ㄕˋ-ㄩㄥˋ": {"適用": 8},
+                           "ㄗㄞˋ-ㄗㄨㄛˋ": {"再做": 4, "在做": 1}, "ㄑㄧㄢˊ-ㄨㄣˊ": {"前文": 1},  # (#99 E'': two writings)
+                           "ㄋㄧˇ-ㄗㄞˋ": {"你再": 1}, "ㄕㄣˊ-ㄇㄛ˙": {"什麼": 19},  # (findings #412: 你再 from the left)
+                           "ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ": {"現在做": 1}, "ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ": {"再做事": 3},  # (findings #414, #416:
+                           # from the left over the split ㄗㄞˋ of 現在｜做事; one way, starting at that of 不再｜作是)
+                           "ㄒㄧㄢˋ-ㄗㄞˋ": {"見再": 3}, "ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ": {"見再做是": 1},  # (findings #415: 見再做是
+                           # inherits 見再's part)
+                           "ㄐㄧㄚ": {"加": 5}},  # (#113: 加 picked, 家裡 not 加里)
+               "english": ["mp3", "up"],
+               "words": {"python": 5, "refactor": 3}, "emails": {"kazumasan@example.com": 3, "a@example.com": 1},
+               "forgot": 0, "forgot_emails": 0,
+               "used": {"phrases": {"ㄋㄧˇ": {"妳": 19990}, "ㄕˋ-ㄩㄥˋ": {"適用": 19990},  # (#78: as AUTOCORRECT's)
+                                    "ㄗㄞˋ-ㄗㄨㄛˋ": {"再做": 19990, "在做": 19990}, "ㄑㄧㄢˊ-ㄨㄣˊ": {"前文": 19990},
+                                    "ㄋㄧˇ-ㄗㄞˋ": {"你再": 19990}, "ㄕㄣˊ-ㄇㄛ˙": {"什麼": 19990},
+                                    "ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ": {"現在做": 19990}, "ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ": {"再做事": 19990},
+                                    "ㄒㄧㄢˋ-ㄗㄞˋ": {"見再": 19990}, "ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ": {"見再做是": 19990},
+                                    "ㄐㄧㄚ": {"加": 19990}},
+                        "words": {"python": 20000, "refactor": 20000},
+                        "emails": {"kazumasan@example.com": 20000, "a@example.com": 20000}}}
+
+
+def _symbol_keys(changes, page=None):
+    from engine import symbols
+    keys = list(symbols.PAGES[page][1]) if page is not None else [""] * len(symbols.KEYS)
+    for key, symbol in changes.items():
+        keys[symbols.KEYS.index(key)] = symbol
+    return keys
+
+
+# 符號鍵盤自訂 (#69): symbols.json of the custom_symbols setting - a page of one's own first (emoji with joiners,
+# modifiers, a flag, a keycap; most keys empty), 一般 with a key changed and two swapped, 數學 hidden, 特殊
+SYMBOLS = {"format": 1, "pages": [
+    {"builtin": None, "name": "表情 :)", "hidden": False,
+     "keys": _symbol_keys({"`": "♪", "a": "😀", "s": "", "d": "👩‍💻", "f": "❤️", "q": "🇹🇼", "w": "1️⃣", "e": "👍🏽",
+                           "1": "é"})},
+    {"builtin": 0, "name": "一般", "hidden": False, "keys": _symbol_keys({"a": "★", "q": "（", "w": "《"}, 0)},
+    {"builtin": 1, "name": "數學", "hidden": True, "keys": _symbol_keys({}, 1)},
+    {"builtin": 2, "name": "特殊", "hidden": False, "keys": _symbol_keys({}, 2)}]}
 
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf-8").split("\n")
+
+
+# #95: the seconds each engine took in compare() - the reference engine (trace.py) and the C++ one (sz_trace) - added up
+# for the setting being run; main() prints them on a "time:" line before the "same:" one, main_jobs reads them back
+SPENT = {"python": 0.0, "c++": 0.0}
+
+
+def time_line(i, python, cpp):
+    """The line a setting's run prints about its time (#95): main_jobs reads it back with read_time."""
+    return f"time: setting {i} python {python:.1f} s, c++ {cpp:.1f} s"
+
+
+def read_time(lines):
+    """(python, c++) seconds from a setting's output (#95), or None when it printed none."""
+    for line in lines:
+        m = re.match(r"time: setting \d+ python ([\d.]+) s, c\+\+ ([\d.]+) s$", line.strip())
+        if m:
+            return float(m.group(1)), float(m.group(2))
+    return None
+
+
+def time_table(rows, configs):
+    """#95: each setting's time, the slowest first - rows: (setting, its whole process's seconds, (python, c++) or
+    None). Printed before the "same:" line (which stays the last), so the full check's record shows it."""
+    out = ["time per setting (slowest first; total = the setting's whole run, python = trace.py, c++ = sz_trace):"]
+    for i, total, sides in sorted(rows, key=lambda r: -r[1]):
+        both = f"python {sides[0]:8.1f} s  c++ {sides[1]:8.1f} s" if sides else "python        ? s  c++        ? s"
+        out.append(f"  {i:>2}  total {total:8.1f} s  {both}  {configs[i]}")
+    return "\n".join(out)
 
 
 TIER = None  # (--tier: (tier, the model file); the C++ side's data folder then)
@@ -528,11 +917,21 @@ def compare(cases, config, tmp):
         f.write("\n".join(cases) + "\n")
     for side in ("py", "cpp"):  # each its own files: 全形 on/off is saved in config.json
         os.makedirs(os.path.join(tmp, side), exist_ok=True)
-        for name in ("user.json", "keys.json", "custom_picks.json", "user_simplified.json"):
+        for name in ("user.json", "keys.json", "custom_picks.json", "user_simplified.json", "forgot.json", "punct.json",
+                     "ja_phrases.json", "ja_picks.json", "zh_fragments.json", "context.json"):
             if os.path.exists(os.path.join(tmp, side, name)):
                 os.remove(os.path.join(tmp, side, name))
-        settings = {k: v for k, v in config.items() if k != "no_quick_fill"}
+        settings = {k: v for k, v in config.items() if k not in ("no_quick_fill", "seed_user", "custom_symbols")}
         files = [("config.json", settings), ("dictionary.json", DICTIONARY)]
+        if config.get("seed_user"):
+            files.append(("user.json", SEEDED_USER))
+        if config.get("seed_user") or config.get("import_memory") or config.get("lm_context") is False:
+            files.append(("zh_fragments.json", ZH_FRAGMENTS_HERE))
+            files.append(("context.json", CONTEXT_HERE))
+        if config.get("custom_symbols"):
+            files.append(("symbols.json", SYMBOLS))
+        elif os.path.exists(os.path.join(tmp, side, "symbols.json")):  # (an earlier setting's)
+            os.remove(os.path.join(tmp, side, "symbols.json"))
         if config.get("no_quick_fill"):
             if os.path.exists(os.path.join(tmp, side, "quick_fill.json")):  # (an earlier setting's)
                 os.remove(os.path.join(tmp, side, "quick_fill.json"))
@@ -540,14 +939,21 @@ def compare(cases, config, tmp):
             files.append(("quick_fill.json", QUICK_FILL))
         if config.get("import_memory"):
             files.append(("import-memory.json", IMPORTED))
+            files.append(("ja_picks.json", JA_PICKS_HERE))
         files.append(("keys.json", AUTOCORRECT))
+        files.append(("punct.json", PUNCT_MEMORY))
+        files.append(("ja_dictionary.json", JA_WORDS))
         for name, data in files:
             with open(os.path.join(tmp, side, name), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
+    began = time.perf_counter()
     py = run([sys.executable, os.path.join(ROOT, "tools", "trace.py"), os.path.join(tmp, "py", "user.json"), script,
               os.path.join(tmp, "py", "config.json")] + (["--tier", *TIER] if TIER else []))
+    middle = time.perf_counter()
     cc = run([EXE, DATA, os.path.join(tmp, "cpp", "user.json"), script,
               os.path.join(tmp, "cpp", "config.json")])
+    SPENT["python"] += middle - began
+    SPENT["c++"] += time.perf_counter() - middle
     case, keys = None, 0
     for i, (a, b) in enumerate(zip(py, cc)):
         if a.startswith("# "):
@@ -561,20 +967,20 @@ def compare(cases, config, tmp):
             sys.exit(1)
     if len(py) != len(cc):
         sys.exit(f"DIFFERENT number of lines: python {len(py)}, c++ {len(cc)}")
-    # both learned the same things
-    with open(os.path.join(tmp, "py", "user.json"), encoding="utf-8") as f:
-        learned_py = json.load(f)
-    with open(os.path.join(tmp, "cpp", "user.json"), encoding="utf-8") as f:
-        learned_cc = json.load(f)
-    if learned_py != learned_cc:
-        sys.exit(f"DIFFERENT user.json with {config}")
-    # (校正記憶 and 代碼記憶 learned the same too)
-    with open(os.path.join(tmp, "py", "keys.json"), encoding="utf-8") as f:
-        corrected_py = json.load(f)
-    with open(os.path.join(tmp, "cpp", "keys.json"), encoding="utf-8") as f:
-        corrected_cc = json.load(f)
-    if corrected_py != corrected_cc:
-        sys.exit(f"DIFFERENT keys.json with {config}")
+    # both learned the same things, 校正記憶 and 代碼記憶 too (keys.json) - a file neither wrote (a sample of a few
+    # hand-written cases, --cases, may learn nothing) is the same on both sides, one only one side wrote is not
+    for name in ("user.json", "keys.json", "punct.json", "ja_phrases.json", "ja_picks.json",
+                 "zh_fragments.json", "context.json"):  # (#83, 日文 plans 6, 7, #80, #98)
+        learned = []
+        for side in ("py", "cpp"):
+            path = os.path.join(tmp, side, name)
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    learned.append(json.load(f))
+            else:
+                learned.append(None)
+        if learned[0] != learned[1]:
+            sys.exit(f"DIFFERENT {name} with {config}")
     # (自訂詞彙 taken with Tab counted the same: custom_picks.json, written once a word is taken)
     picks = []
     for side in ("py", "cpp"):
@@ -596,6 +1002,12 @@ def compare(cases, config, tmp):
             simp.append(None)
     if simp[0] != simp[1]:
         sys.exit(f"DIFFERENT user_simplified.json with {config}")
+    forgot = []  # 記憶清單 (#65): the last deletion applied, the same on both sides
+    for side in ("py", "cpp"):
+        path = os.path.join(tmp, side, "forgot.json")
+        forgot.append(json.load(open(path, encoding="utf-8")) if os.path.exists(path) else None)
+    if forgot[0] != forgot[1]:
+        sys.exit(f"DIFFERENT forgot.json with {config}")
     return keys
 
 
@@ -654,15 +1066,25 @@ def main(count=2000, seed=1, only=None):
     pool = readings_pool(lexicon)
     total, cases_run = 0, 0
     with tempfile.TemporaryDirectory() as tmp:
-        for config in configs:
+        for k, config in enumerate(configs):
             rng = random.Random(seed)
             cases = CASES + [random_case(rng, pool, english) for _ in range(count)]
+            SPENT.update({"python": 0.0, "c++": 0.0})
             total += compare(cases, config, tmp)
             cases_run += len(cases)
+            print(time_line(only if only is not None else k, SPENT["python"], SPENT["c++"]))  # (#95)
     print(f"same: {cases_run} cases, {total} keys, {len(configs)} settings, {frames} photo frames"
           + (f", 選字模型 {TIER[0]} {os.path.basename(TIER[1])}" if TIER else ""))
     if lm_dir:
         lm_dir.cleanup()
+
+
+def worker_args(count, seed, i):
+    """The command line of setting i's own process (main_jobs): this one's random cases and its hand-written ones by
+    --hand - by --cases they would be a sample with no random cases (findings #122: tests/test_compare_args.py reads
+    these back)."""
+    return ([str(count), str(seed), "--only", str(i)] + (["--tier", *TIER] if TIER else [])
+            + ["--exe", EXE, "--hand", str(len(CASES))])
 
 
 def main_jobs(count, seed, jobs):
@@ -672,34 +1094,38 @@ def main_jobs(count, seed, jobs):
         sys.exit(f"build the C++ engine first: {EXE} not found")
     n = len(CONFIGS)
     frames = compare_frames()
-    extra = (["--tier", *TIER] if TIER else []) + ["--exe", EXE, "--cases", str(len(CASES))]
     procs, failed = {}, []
     lock = threading.Lock()  # (a process is started, or all are stopped, never both at once)
     # (the children's temporary folders - with --tier a copy of data/ each - inside one of ours, removed at the end:
     # a child stopped by taskkill cleans up nothing itself)
     root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", TEMP=root.name, TMP=root.name)
+    # (#59: sz_trace spreads a large batch over a few threads, as the engine does; the settings at once share half the
+    # processors between them - the user's rule for these runs - at least one thread each, unless one was set)
+    env.setdefault("DUALITYIME_LM_THREADS", str(max(1, min(4, ((os.cpu_count() or 2) // 2) // max(1, min(jobs, n))))))
 
     def one(i):
-        cmd = [sys.executable, os.path.abspath(__file__), str(count), str(seed), "--only", str(i)] + extra
+        cmd = [sys.executable, os.path.abspath(__file__)] + worker_args(count, seed, i)
         with lock:
             if failed:
-                return i, None, ""
+                return i, None, "", 0.0
+            began = time.perf_counter()
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
             procs[i] = p
         out = p.communicate()[0].decode("utf-8", "replace")
-        return i, p.returncode, out
+        return i, p.returncode, out, time.perf_counter() - began
 
-    cases_run, total = 0, 0
+    cases_run, total, times = 0, 0, []
     with ThreadPoolExecutor(max(1, min(jobs, n))) as pool:
         futures = [pool.submit(one, i) for i in range(n)]
         for fut in as_completed(futures):
-            i, code, out = fut.result()
+            i, code, out, seconds = fut.result()
             last = [line for line in out.splitlines() if line.strip()]
             if code == 0 and last and last[-1].startswith("same: "):
                 words = last[-1].split()
                 cases_run += int(words[1])
                 total += int(words[3])
+                times.append((i, seconds, read_time(last)))  # (#95)
                 continue
             with lock:
                 failed.append((i, code, out))
@@ -707,51 +1133,79 @@ def main_jobs(count, seed, jobs):
                     f.cancel()
                 for p in procs.values():
                     if p.poll() is None:  # (with what it started: trace.py, sz_trace - a child outlives its parent)
-                        if os.name == "nt":
-                            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
-                        else:
-                            p.kill()
+                        p.kill()
             break
     root.cleanup()
     if failed:
         i, code, out = failed[0]
         print(out.rstrip())
         sys.exit(f"setting {i} {CONFIGS[i] if not TIER else tier_configs(TIER[0])[i]} stopped (exit {code})")
+    print(time_table(times, CONFIGS if not TIER else tier_configs(TIER[0])))  # (#95)
     print(f"same: {cases_run} cases, {total} keys, {n} settings, {frames} photo frames"
           + (f", 選字模型 {TIER[0]} {os.path.basename(TIER[1])}" if TIER else ""))
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
+def parse_args(args):
+    """The command line as values (tests/test_compare_args.py): count and seed of the random cases, how many
+    hand-written cases (None: all), only, jobs (None: the default), exe and tier (None: as set). --cases N is a sample:
+    the first N hand-written cases and no random ones - the guard lets compare.py run outside tools/longrun.py only
+    with it (CLAUDE.md Workflow 2; 2026-11-25 `--cases 15` still ran 2000 random cases on 15 settings for 78 minutes);
+    a count above 0 with it stops. --hand N (main_jobs' processes): the first N hand-written cases, the count beside."""
+    args = list(args)
+    out: dict = {"tier": None, "cases": None, "exe": None, "only": None, "jobs": None}
+    sample = "--cases" in args
     if "--lm-plus" in args:
         sys.exit("--lm-plus is gone: use --tier plus|max <file> (every setting then runs as that tier, with its own parameters; --lm-plus ran any file as plus)")
     if "--tier" in args:
         i = args.index("--tier")
         if args[i + 1] not in ("plus", "max"):
             sys.exit(f"--tier plus|max <file>, not {args[i + 1]}")
-        TIER = (args[i + 1], os.path.abspath(args[i + 2]))
+        out["tier"] = (args[i + 1], os.path.abspath(args[i + 2]))
+        # (the file must record that tier: both engines would otherwise run light's model as "no file" and print same
+        # for a measurement of the wrong tier - 2026-12-04, engine/lm.py load_file, cpp LanguageModel::get)
+        from engine import lm
+        try:
+            lm.load_file(out["tier"][1], out["tier"][0])
+        except (OSError, ValueError) as e:
+            sys.exit(f"--tier {args[i + 1]} {args[i + 2]}: {e}")
         del args[i:i + 3]
-    only = jobs = None
-    if "--cases" in args:
-        i = args.index("--cases")
-        CASES = CASES[:int(args[i + 1])]
-        del args[i:i + 2]
+    for flag in ("--cases", "--hand"):
+        if flag in args:
+            i = args.index(flag)
+            out["cases"] = int(args[i + 1])
+            del args[i:i + 2]
     if "--exe" in args:
         i = args.index("--exe")
-        EXE = os.path.abspath(args[i + 1])
+        out["exe"] = os.path.abspath(args[i + 1])
         del args[i:i + 2]
     if "--only" in args:
         i = args.index("--only")
-        only = int(args[i + 1])
+        out["only"] = int(args[i + 1])
         del args[i:i + 2]
     if "--jobs" in args:
         i = args.index("--jobs")
-        jobs = int(args[i + 1])
+        out["jobs"] = int(args[i + 1])
         del args[i:i + 2]
-    if jobs is None:
-        jobs = max(1, (os.cpu_count() or 2) // 2)
     nums = [int(a) for a in args[:2]]
-    if only is not None or jobs <= 1:
-        main(*nums, only=only)
+    if sample and nums and nums[0]:
+        sys.exit("--cases runs the first N hand-written cases only, no random ones (a sample, started without "
+                 "tools/longrun.py): for random cases leave --cases out and start the run through tools/longrun.py "
+                 "(CLAUDE.md Workflow 2)")
+    out["count"] = 0 if sample else nums[0] if nums else 2000
+    out["seed"] = nums[1] if len(nums) > 1 else 1
+    return out
+
+
+if __name__ == "__main__":
+    a = parse_args(sys.argv[1:])
+    if a["tier"]:
+        TIER = a["tier"]
+    if a["cases"] is not None:
+        CASES = CASES[:a["cases"]]
+    if a["exe"]:
+        EXE = a["exe"]
+    jobs = a["jobs"] if a["jobs"] is not None else max(1, (os.cpu_count() or 2) // 2)
+    if a["only"] is not None or jobs <= 1:
+        main(a["count"], a["seed"], only=a["only"])
     else:
-        main_jobs(nums[0] if nums else 2000, nums[1] if len(nums) > 1 else 1, jobs)
+        main_jobs(a["count"], a["seed"], jobs)

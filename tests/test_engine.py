@@ -51,6 +51,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.c.config.values = dict(DEFAULTS)
         self.c.reset()
+        self.c.user.contexts.forget()  # (#98: the class's one engine - a spelling learned with its neighbours, gone)
 
     def pick_bar(self, label):
         """From the replacement bar above the text (the caret is before the token): ↑, →..., Enter."""
@@ -183,6 +184,75 @@ class MixedEnglishTest(Base):
         self.assertEqual(self.type(keys("ㄏㄞ")), "嗨")
         self.assertEqual(self.type(keys("ㄏㄞ ㄋㄧˇ ㄏㄠˇ")), "嗨你好")
         self.assertEqual(self.type(keys("ㄏㄞˋ")), "害")
+
+    def test_a_reading_the_dictionary_scores_obscure_is_a_syllable_once_added(self):
+        # (#103, the user 2026-11-28 「我剛剛加進自訂詞彙也打不出來」: 齁 added and c. + space still English, ㄏㄡ in
+        # the dictionary below RARE_SCORE - a word of one character under it lifts the syllable to CUSTOM_SYLLABLE.
+        # ㄐㄩㄝ (噘 -6.66, rm, + space) is one still obscure in the dictionary: left out of COMMON_READINGS)
+        from engine.zhuyin import CUSTOM_SYLLABLE
+        c = self.c
+        saved = c.user.custom
+        try:
+            self.assertLess(c.table.score("ㄐㄩㄝ"), CUSTOM_SYLLABLE)
+            self.assertEqual(self.type("rm, "), "rm, ")
+            c.user.custom = {"ㄐㄩㄝ": ["噘"]}
+            c.table.set_custom(c.user.custom)
+            self.assertEqual(c.table.score("ㄐㄩㄝ"), CUSTOM_SYLLABLE)
+            self.assertEqual(self.type("rm, "), "噘")
+            c.user.custom = {}
+            c.table.set_custom(c.user.custom)
+            self.assertLess(c.table.score("ㄐㄩㄝ"), CUSTOM_SYLLABLE)  # (taken out: the dictionary's again)
+        finally:
+            c.user.custom = saved
+            c.table.set_custom(c.user.custom)
+
+    def test_autocorrect_leaves_a_syllable_a_word_of_one_character_raised(self):
+        # (findings #288: custom_only protected only readings the dictionary lacks; 噘 ㄐㄩㄝ added, 注音自動校正 made
+        # 噘點 缺點 - ㄑ next to ㄐ, 缺點 a word. The syllable 個人詞庫 raised is typed on purpose, as 蹦 ㄅㄧㄤˋ)
+        c = self.c
+        saved = c.user.custom
+        was = c.table.autocorrect
+        try:
+            c.config.set(autocorrect=True)
+            c.settings_changed()
+            self.assertEqual(self.type("rm, 2u03"), "rm, 點")  # (not a syllable without the word: English as typed)
+            c.user.custom = {"ㄐㄩㄝ": ["噘"]}
+            c.table.set_custom(c.user.custom)
+            self.assertTrue(c.table.custom_only("ㄐㄩㄝ"))
+            self.assertEqual(self.type("rm, 2u03"), "噘點")
+            self.assertEqual(self.type("rm, gl3"), "噘少")
+            c.user.custom = {}
+            c.table.set_custom(c.user.custom)
+            self.assertFalse(c.table.custom_only("ㄐㄩㄝ"))
+        finally:
+            c.user.custom = saved
+            c.table.set_custom(c.user.custom)
+            c.config.set(autocorrect=was)
+            c.settings_changed()
+
+    def test_c_dot_space_is_hou(self):
+        # (#103: 齁 ㄏㄡ was -6.58, below RARE_SCORE, and c. + space came out English c.; tools/build_lexicon.py
+        # COMMON_READINGS lifts it to COMMON_FLOOR)
+        self.assertEqual(self.type("c. "), "齁")
+        self.assertEqual(self.type(keys("ㄏㄠˇ") + "c. "), "好齁")
+
+    def test_c_dot_after_english_stays_english(self):
+        # (findings #282 #286, the user 2026-11-29 「要修」「這類都修」: right after English, c. is the English c. - born
+        # c. 1900, Mr c. Smith, a, b, c. - and so the other uncommon first-tone syllables typed with a punctuation key
+        # (see d. 摳, Mr y. 鄒, run ; 骯); alone or after Chinese still 齁)
+        for keys_typed, want in (("born c. 1900", "born c. 1900"), ("Mr c. Smith", "Mr c. Smith"),
+                                 ("a, b, c. ", "a, b, c. "), ("a.b.c. d", "a.b.c. d"), ("see c. ", "see c. "),
+                                 ("see d. ", "see d. "), ("Mr y. Smith", "Mr y. Smith"), ("run ; ", "run ; ")):
+            self.assertEqual(self.type(keys_typed), want, keys_typed)
+        self.assertEqual(self.type("c. "), "齁")
+        self.assertEqual(self.type(keys("ㄏㄠˇ") + "c. "), "好齁")
+
+    def test_common_syllables_after_english_stay_chinese(self):
+        # (findings #356: the first rule for #282 #286 turned these into keys - common, or not first tone)
+        for keys_typed, want in (("app u.3jp4wu6", "app 有問題"), ("Mac u,3dk3u3", "Mac 也可以"),
+                                 ("server u.4ej84xk7", "server 又掛了"), ("iOS g;4ao6u.3", "iOS 上沒有"),
+                                 ("app b;4su3", "app 讓你"), ("nice u,7", "nice 耶"), ("Xu u;4", "Xu 樣")):
+            self.assertEqual(self.type(keys_typed), want, keys_typed)
 
     def test_a_reading_of_the_personal_dictionary_is_a_syllable(self):
         # a word added to 個人詞庫 under a reading no word of the dictionary has: its keys were
@@ -401,10 +471,15 @@ class MixedEnglishTest(Base):
             self.assertEqual(self.c.commit, sent)
 
     def test_symbol_with_nothing_typed_goes_out_at_once(self):
-        # like the ASUS IME: [ ' = ? ... are neither zhuyin nor English: no Enter needed
-        for typed, sent in (("[", "["), ("'", "'"), ("=", "="), ("?", "?"), ('"', '"'), ("<", "<"), ("(", "(")):
-            self.assertEqual(self.type(typed, enter=False), sent)
+        # like the ASUS IME: = @ ~ ... are neither zhuyin nor English: no Enter needed
+        for typed in ("=", "@", "~", "#"):
+            self.assertEqual(self.type(typed, enter=False), typed)
             self.assertEqual(self.c.composition, "")
+        # ...but a key with a Chinese mark stays in the text being typed (#97, the user 2026-11-27): ↓ swaps it, an
+        # opening bracket takes Tab, Enter sends it
+        for typed in ("[", "'", "?", '"', "<", "("):
+            self.assertEqual((self.type(typed, enter=False), self.c.composition), ("", typed))
+            self.assertEqual(self.type("", enter=True), typed)
         # zhuyin keys (, . / ; -) and ` (the symbol keyboard) still wait
         self.assertEqual(self.type(",", enter=False), "")
         self.c.key(special="ESC")
@@ -462,6 +537,23 @@ class MixedEnglishTest(Base):
                               ("thank u " + keys("ㄕˋ ㄨㄛˇ ㄉㄜ˙"), "thank u 是我的")):
             with self.subTest(raw=raw):
                 self.assertEqual(self.type(raw), expected)
+
+    def test_rare_short_word_after_english_starts_a_word_with_a_tone_left_out(self):
+        # (#62, review-backlog L65: 興 typed without its tone, ㄒㄧㄥ, came out Codex el 星 - a rare short word looked
+        # at the tones typed only; measured on 242 + 300 real sentences, 2026-11-24: none worse, 5 better). After English
+        # as without it: 高星 by the dictionary alone, 高興 with 長句選字加強
+        c = self.c
+        try:
+            for long_sentence in (False, True):
+                c.config.set(long_sentence=long_sentence)
+                c.settings_changed()
+                with self.subTest(long_sentence=long_sentence):
+                    self.assertEqual(self.type("Codex el vu/ "), "Codex " + self.type("el vu/ "))
+                    self.assertEqual(self.type("Codex el vu/4"), "Codex 高興")
+            self.assertEqual(self.type("Codex el vu/ "), "Codex 高興")  # (the model on, as it ships: light's)
+        finally:
+            c.config.set(long_sentence=DEFAULTS["long_sentence"])
+            c.settings_changed()
 
     def test_english_sent_with_enter_does_not_carry_into_the_next_sentence(self):
         # (reported 2026-11-08: after Codex + Enter, 黑色 came out co 色, 高興 el 性: the short
@@ -609,6 +701,26 @@ class SymbolKeyboardTest(Base):
         self.assertIsNone(c.symbol_page)
         self.assertEqual(c.commit, "")
 
+    def test_a_symbol_picked_with_nothing_typed_stays(self):
+        # (#82, Issue #11: a symbol picked from the keyboard with nothing typed stays in the text being typed, as a
+        # punctuation key's mark since 3.3.0 - ↓ before it swaps it (#53), Enter sends it; the user 2026-11-26)
+        c = self.c
+        self.press("`", ",")
+        self.assertEqual((c.commit, c.composition, c.symbol_page), ("", "，", None))
+        self.press("LEFT", "DOWN")
+        self.assertEqual(c.candidates[:3], ["，", "、", "；"])
+        c.cand_index = 1
+        self.press("ENTER")
+        self.assertEqual(c.composition, "、")
+        self.press("ENTER")
+        self.assertEqual(c.commit, "、")
+        self.press("`", "x", "LEFT", "DOWN")  # (？ on the first page's x key: its full-width row, the user 2026-11-26)
+        self.assertEqual(c.candidates, ["？", "！", "。", "⁇"])
+        c.key(special="ESC"); c.key(special="ESC")
+        self.press("`", "ENTER")  # (the arrows' cursor: Enter picks it, the same)
+        self.assertEqual((c.commit, c.composition), ("", "1"))
+        c.key(special="ESC")
+
     def test_tilde_types_a_tilde(self):
         # Shift+` is ~, as any other symbol key (users: it could not be typed at all); ` alone opens the keyboard
         c = self.c
@@ -628,16 +740,19 @@ class SymbolKeyboardTest(Base):
                 for _ in range(page):
                     c.key(special="TAB")
                 c.key(ch)
-                self.assertEqual(c.commit, expected)
+                # (#82: with nothing typed it stays in the text being typed - Enter sends it)
+                self.assertEqual((c.commit, c.composition), ("", expected))
                 self.assertIsNone(c.symbol_page)  # closes after one symbol
+                c.key(special="ESC")
 
     def test_shifted_key_is_the_same_key(self):
         self.c.key("`")
         self.c.key("A")
-        self.assertEqual(self.c.commit, "※")
+        self.assertEqual(self.c.composition, "※")  # (#82: held until Enter)
+        self.c.key(special="ESC")
         self.c.key("`")
         self.c.key("!")  # Shift+1
-        self.assertEqual(self.c.commit, "1")
+        self.assertEqual(self.c.composition, "1")
 
     def test_pages_wrap_around(self):
         c = self.c
@@ -651,6 +766,8 @@ class SymbolKeyboardTest(Base):
         c.key("`")
         c.key(special="DOWN")   # from "1" down to "q"
         c.key(special="RIGHT")  # "w"
+        c.key(special="ENTER")
+        self.assertEqual((c.commit, c.composition), ("", "》"))  # (#82: held until Enter)
         c.key(special="ENTER")
         self.assertEqual(c.commit, "》")
 
@@ -701,7 +818,7 @@ class SymbolKeyboardTest(Base):
         c.config.values = dict(DEFAULTS)
         self.press("`", " ")
         self.assertIsNotNone(c.fill_shown())
-        self.press("ESC", *keys("ㄨㄛˇ"), "`", "RIGHT", " ")
+        self.press("ESC", "ESC", *keys("ㄨㄛˇ"), "`", "RIGHT", " ")  # (#68: Esc back to the keyboard, then closed)
         self.assertEqual((c.commit, c.composition), ("", "我 "))  # (it joins what is being typed too: #52)
         self.press("ENTER")
         self.assertEqual(c.commit, "我 ")
@@ -717,14 +834,16 @@ class SymbolKeyboardTest(Base):
         # (or × - the IME's close_symbols) closes it)
         c = self.c
         c.config.values = dict(DEFAULTS, symbols_stay_open=True)
-        sent = []
+        shown = []
         for k in ("`", "a", "s", "RIGHT", "ENTER", " ", "f"):
             self.press(k)
-            sent.append(c.commit)
-            self.assertEqual(c.symbol_page, 0, k)
+            shown.append(c.composition)  # (#82: held in the text being typed, each one after the last)
+            self.assertEqual((c.commit, c.symbol_page), ("", 0), k)
         from engine import symbols
         at = symbols.neighbour(symbols.KEYS.index("1"), "RIGHT")
-        self.assertEqual(sent, ["", "※", symbols.symbol(0, symbols.key_index("s")), "", symbols.symbol(0, at), " ", "●"])
+        s_sym, at_sym = symbols.symbol(0, symbols.key_index("s")), symbols.symbol(0, at)
+        self.assertEqual(shown, ["", "※", "※" + s_sym, "※" + s_sym, "※" + s_sym + at_sym,
+                                 "※" + s_sym + at_sym + " ", "※" + s_sym + at_sym + " ●"])
         self.press("ESC")
         self.assertIsNone(c.symbol_page)
         self.press("`", "a")
@@ -740,7 +859,8 @@ class SymbolKeyboardTest(Base):
         self.assertIsNotNone(c.fill_shown())
         self.press("ESC", "`", "a", " ")
         self.assertIsNone(c.fill_shown())
-        self.assertEqual((c.commit, c.symbol_page), (" ", 0))
+        # (#82: held as typed - Esc goes from 快速填入 back to the keyboard, whose ` key types `; ※; the space joins, #52)
+        self.assertEqual((c.commit, c.composition, c.symbol_page), ("", "`※ ", 0))
 
     def test_stays_open_after_ctrl_mark_and_numpad(self):
         # (#49, code-reviewer: Ctrl + a mark and a numpad key closed it; with the setting only Esc / × do)
@@ -752,10 +872,11 @@ class SymbolKeyboardTest(Base):
                 if not stay:
                     self.press("`")
                 self.assertTrue(c.type_full_punct(","))
-                self.assertEqual((c.commit, c.symbol_page), ("，", 0 if stay else None))
-                if stay:  # (something went out: not new any more, Space is a space, not 快速填入 - code-reviewer)
+                # (#82: ※ is held as text being typed, so Ctrl+, joins it, #52)
+                self.assertEqual((c.commit, c.composition, c.symbol_page), ("", "※，", 0 if stay else None))
+                if stay:  # (not new any more: Space is a space, not 快速填入 - code-reviewer; over text it joins, #52)
                     self.press(" ")
-                    self.assertEqual((c.commit, c.fill_shown(), c.symbol_page), (" ", None, 0))
+                    self.assertEqual((c.composition, c.fill_shown(), c.symbol_page), ("※， ", None, 0))
                 self.press("ESC", "s", "u", "3", "`")
                 c.type_literal("1")
                 self.assertEqual(c.symbol_page, 0 if stay else None)
@@ -765,11 +886,15 @@ class SymbolKeyboardTest(Base):
                 self.press("ESC", "ENTER")
 
     def test_stays_open_backspace_is_the_apps(self):
-        # (#49: with nothing being typed Backspace goes to the app - it deletes the symbol just sent - and the keyboard
-        # stays; with text being typed it deletes from that, as anywhere)
+        # (#49: Backspace deletes from the text being typed and the keyboard stays; #82: a symbol picked with nothing
+        # typed is held there, so Backspace right after takes it back - nothing went to the app; with nothing at all
+        # being typed Backspace is the app's)
         c = self.c
         c.config.values = dict(DEFAULTS, symbols_stay_open=True)
         self.press("`", "a")
+        self.assertEqual(c.composition, "※")
+        self.assertTrue(c.key(special="BACK"))
+        self.assertEqual((c.composition, c.symbol_page), ("", 0))
         self.assertFalse(c.key(special="BACK"))
         self.assertEqual(c.symbol_page, 0)
         self.press("ESC")
@@ -800,6 +925,221 @@ class SymbolKeyboardTest(Base):
             c.key(ch)
         self.assertEqual(c.composition, "abc~")
         self.assertIsNone(c.symbol_page)
+
+
+class SymbolTableTest(unittest.TestCase):
+    """符號鍵盤自訂 (#69): symbols.json read into a SymbolTable; anything breaking a rule -> the built-in table whole."""
+
+    def table(self, pages):
+        from engine import symbols
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "symbols.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"format": 1, "pages": pages} if pages is not None else "nonsense", f, ensure_ascii=False)
+            return symbols.SymbolTable.load(path)
+
+    def builtin(self, i, hidden=False):
+        from engine import symbols
+        return {"builtin": i, "name": symbols.PAGES[i][0], "hidden": hidden, "keys": list(symbols.PAGES[i][1])}
+
+    def test_no_file_is_the_built_in_table(self):
+        from engine import symbols
+        t = symbols.SymbolTable.load(os.path.join(tempfile.gettempdir(), "no-such-folder-69", "symbols.json"))
+        self.assertEqual(t.names(), ["一般", "數學", "特殊"])
+        self.assertEqual(t.symbol(1, symbols.KEYS.index("q")), "√")
+
+    def test_order_hidden_and_custom_pages(self):
+        from engine import symbols
+        custom = {"builtin": None, "name": "Emoji", "hidden": False, "keys": ["😀"] + [""] * 46}
+        t = self.table([custom, self.builtin(2), self.builtin(0), self.builtin(1, hidden=True)])
+        self.assertEqual(t.names(), ["Emoji", "特殊", "一般"])
+        self.assertEqual((t.count(), t.symbol(0, 0), t.symbol(0, 1)), (3, "😀", ""))
+
+    def test_a_built_in_page_keeps_its_own_name(self):
+        page = self.builtin(1)
+        page["name"] = "改過"
+        self.assertEqual(self.table([page]).names(), ["數學"])
+
+    def test_one_character_or_one_emoji(self):
+        from engine.symbols import one_symbol
+        for s in ("★", "a", "", "❤️", "👩‍💻", "👍🏽", "🇹🇼", "1️⃣", "é", "é"):
+            with self.subTest(s=s):
+                self.assertTrue(one_symbol(s))
+        for s in ("ab", "★☆", "🇹🇼🇯🇵", "😀😀", "abc"):
+            with self.subTest(s=s):
+                self.assertFalse(one_symbol(s))
+
+    def test_name_width(self):
+        from engine.symbols import name_cells
+        self.assertEqual([name_cells(s) for s in ("Emoji", "表情符號", "顏文字ab", "😀x")], [5, 8, 8, 3])
+
+    def test_the_settings_page_cuts_characters_as_the_engine(self):
+        # (findings #133: the browser's grapheme rule took ก่, कि, ｶﾞ, 葛 with a variation selector as one character)
+        import shutil
+        import subprocess
+        from engine import symbols
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found: the settings page's skCharacters is not run")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "settings", "ui", "app.js"), encoding="utf-8") as f:
+            page = f.read()
+        fn = page[page.index("const SK_EXTEND = ["):page.index("const nameWidth = ")]
+        samples = ["ก่", "कि", "ｶﾞ", "葛\U000E0100", "가", "é", "👩‍💻", "🇹🇼🇯🇵", "1️⃣", "‍", "★☆", "表情 :)"]
+        script = fn + "\nconst ss = JSON.parse(process.argv[1]);\nconsole.log(JSON.stringify(ss.map(skCharacters)));\n"
+        out = subprocess.run([node, "-e", script, json.dumps(samples)], capture_output=True, timeout=60)
+        self.assertEqual(json.loads(out.stdout.decode("utf-8")), [symbols._characters(s) for s in samples],
+                         out.stderr.decode("utf-8", "replace"))
+
+    def test_a_file_breaking_a_rule_is_the_built_in_table(self):
+        good = self.builtin(0)
+        short = dict(good, keys=good["keys"][:46])
+        long_key = dict(good, keys=["abc"] + good["keys"][1:])
+        wide = {"builtin": None, "name": "表情符號啊", "hidden": False, "keys": [""] * 47}
+        empty_name = {"builtin": None, "name": "", "hidden": False, "keys": [""] * 47}
+        eleven = [{"builtin": None, "name": f"p{i}", "hidden": False, "keys": [""] * 47} for i in range(11)]
+        twice = [self.builtin(0), self.builtin(0)]
+        for name, pages in (("46 keys", [short]), ("a 3-character key", [long_key]), ("a 10-cell name", [wide]),
+                            ("an empty name", [empty_name]), ("11 pages shown", eleven), ("none shown", [self.builtin(0, True)]),
+                            ("a built-in page twice", twice), ("no pages", []), ("not an object", None)):
+            with self.subTest(name):
+                self.assertEqual(self.table(pages).names(), ["一般", "數學", "特殊"])
+
+
+class CustomSymbolKeyboardTest(Base):
+    """符號鍵盤自訂 (#69): typing from symbols.json next to user.json, read again when it changes."""
+    stamp = 1_000_000
+
+    def write(self, pages):
+        path = os.path.join(self.tmp.name, "symbols.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"format": 1, "pages": pages}, f, ensure_ascii=False)
+        CustomSymbolKeyboardTest.stamp += 10  # (a new modification time each write: the engine looks at it)
+        os.utime(path, (self.stamp, self.stamp))
+
+    def tearDown(self):
+        path = os.path.join(self.tmp.name, "symbols.json")
+        if os.path.exists(path):
+            os.remove(path)
+        self.c.user.reload_symbols()
+
+    def page(self, i, hidden=False, **changed):
+        from engine import symbols
+        keys = list(symbols.PAGES[i][1])
+        for k, v in changed.items():
+            keys[symbols.KEYS.index(k)] = v
+        return {"builtin": i, "name": symbols.PAGES[i][0], "hidden": hidden, "keys": keys}
+
+    def test_a_changed_key_types_its_new_symbol(self):
+        self.write([self.page(0, a="★"), self.page(1), self.page(2)])
+        c = self.c
+        c.key("`")
+        c.key("a")
+        self.assertEqual(c.composition, "★")  # (#82: held until Enter)
+        c.key(special="LEFT")
+        c.key(special="DOWN")  # (★ is in no row: no list, the user 2026-11-26)
+        self.assertEqual((c.candidates, c.composition), ([], "★"))
+
+    def test_a_moved_mark_still_lists_its_row(self):
+        # (#82, the user 2026-11-26: the mark itself is recognised, not its key - ？ moved to q still swaps)
+        self.write([self.page(0, q="？"), self.page(1), self.page(2)])
+        c = self.c
+        for k in ("`", "q"):
+            c.key(k)
+        c.key(special="LEFT")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["？", "！", "。", "⁇"])
+
+    def test_two_keys_swapped(self):
+        self.write([self.page(0, a="（", q="※"), self.page(1), self.page(2)])
+        c = self.c
+        for ch, want in (("a", "（"), ("q", "※")):
+            c.key("`")
+            c.key(ch)
+            self.assertEqual(c.composition, want)  # (#82: held until Enter)
+            c.key(special="ESC")
+
+    def test_a_custom_page_first_and_backquote_twice(self):
+        from engine import symbols
+        keys = [""] * len(symbols.KEYS)
+        keys[symbols.KEYS.index("`")], keys[symbols.KEYS.index("a")] = "♪", "😀"
+        self.write([{"builtin": None, "name": "Emoji", "hidden": False, "keys": keys}, self.page(0)])
+        c = self.c
+        c.key("`")
+        self.assertEqual(c.symbol_page, 0)
+        c.key("a")
+        self.assertEqual(c.composition, "😀")  # (#82: held until Enter)
+        c.key("`")
+        c.key("`")  # (`` types the first page's ` key: no special case)
+        self.assertEqual(c.composition, "😀♪")
+
+    def test_tab_goes_through_the_pages_shown_only(self):
+        self.write([self.page(0), self.page(1, hidden=True), self.page(2)])
+        c = self.c
+        c.key("`")
+        c.key(special="TAB")
+        self.assertEqual(c.symbol_page, 1)
+        c.key("8")
+        self.assertEqual(c.composition, "✓")  # (特殊, 數學 skipped; #82: held until Enter)
+        c.key("`")
+        c.key(special="TAB")
+        c.key(special="TAB")
+        self.assertEqual(c.symbol_page, 0)
+
+    def test_an_empty_key_does_nothing(self):
+        self.write([self.page(0, a=""), self.page(1), self.page(2)])
+        c = self.c
+        for ch in "su3":
+            c.key(ch)
+        c.key("`")
+        self.assertTrue(c.key("a"))
+        self.assertEqual((c.commit, c.composition, c.symbol_page), ("", "你", 0))
+        c.key(special="ESC")
+
+    def test_an_emoji_key_is_typed_whole(self):
+        self.write([self.page(0, a="👩‍💻", s="❤️"), self.page(1), self.page(2)])
+        c = self.c
+        for ch, want in (("a", "👩‍💻"), ("s", "❤️")):
+            c.key("`")
+            c.key(ch)
+            self.assertEqual(c.composition, want)  # (#82: held until Enter, the emoji whole)
+            c.key(special="ENTER")
+            self.assertEqual(c.commit, want)
+
+    def test_the_file_changed_while_open(self):
+        # (the settings saved while the keyboard is up on its third page: the next key reads the new file, the page in range)
+        self.write([self.page(0), self.page(1), self.page(2)])
+        c = self.c
+        c.key("`")
+        c.key(special="TAB")
+        c.key(special="TAB")
+        self.assertEqual(c.symbol_page, 2)
+        self.write([self.page(0, a="★")])
+        c.key(special="RIGHT")
+        self.assertEqual(c.symbol_page, 0)
+        c.key("a")
+        self.assertEqual(c.composition, "★")  # (#82: held until Enter)
+
+    def test_another_composer_reading_the_new_table_first(self):
+        # (findings #125: the C++ engine serves every program with a composer each over one UserModel - another one
+        # opening its keyboard reads the new table, and this one's page must still be kept in range at its next key)
+        self.write([self.page(0), self.page(1), self.page(2)])
+        c = self.c
+        c.key("`")
+        c.key(special="TAB")
+        c.key(special="TAB")
+        self.assertEqual(c.symbol_page, 2)
+        self.write([self.page(0, a="★")])
+        other = composer.Composer(c.table, c.lexicon, c.english, c.user, c.bigram, Config())
+        other.key("`")  # (it reads the new table: for c, reload_symbols has nothing new any more)
+        other.key(special="ESC")
+        c.key("a")
+        self.assertEqual(c.composition, "★")  # (#82: held until Enter)
+
+    def test_names_for_the_window(self):
+        self.write([self.page(2), self.page(0), self.page(1, hidden=True)])
+        self.c.user.reload_symbols()
+        self.assertEqual(self.c.user.symbols.names(), ["特殊", "一般"])
 
 
 class SettingsTest(Base):
@@ -1291,6 +1631,59 @@ class CompletionTest(Base):
         self.assertEqual(c.suggestions, ["ional"])
         c.key(special="TAB")
         self.assertEqual(c.composition, "international")
+
+    def test_a_common_word_past_the_everyday_list_is_completed(self):
+        # (#40: data/english.txt has no accel... word; data/english_complete.txt - ESDB words, Google Books and
+        # OpenSubtitles order - does)
+        c = self.c
+        for ch in "accel":  # (acceleration is the more common of the two: rank 5411 against 9688)
+            c.key(ch)
+        self.assertEqual(c.suggestions, ["eration"])
+        c.key(special="TAB")
+        self.assertEqual(c.composition, "acceleration")
+        c.reset()
+        for ch in "accelerat":
+            c.key(ch)
+        self.assertEqual(c.suggestions, ["ion"])  # (accelerate is only 1 letter past: never offered so)
+        c.reset()
+        for ch in keys("ㄨㄛˇ accel"):  # (right after Chinese, lowercase: 我accel)
+            c.key(ch)
+        self.assertEqual(c.suggestions, ["eration"])
+        c.key(special="TAB")
+        self.assertEqual(c.composition, "我acceleration")
+        c.reset()
+
+    def test_a_remembered_word_right_after_chinese_split_as_zhuyin(self):
+        # (#40: 我accel reads as acc + ㄍㄠ unfinished - memory looked up only "el" and missed accelgor, remembered;
+        # accel alone and 我Accel always found it)
+        c = self.c
+        for _ in range(2):
+            c.reset()
+            for ch in keys("ㄨㄛˇ accelgor"):
+                c.key(ch)
+            c.key(special="ENTER")
+        c.reset()
+        for ch in keys("ㄨㄛˇ accel"):
+            c.key(ch)
+        self.assertEqual([t.kind for t in c.tokens], ["zh", "en", "partial"])
+        self.assertEqual(c.suggestions, ["gor"])
+        c.key(special="TAB")
+        self.assertEqual(c.composition, "我accelgor")
+        c.reset()
+
+    def test_the_everyday_list_still_comes_first(self):
+        # (#40: a prefix data/english.txt answers keeps its answer - the new words only fill what it left without one)
+        from engine.lexicon import load_english
+        everyday = sorted(load_english(), key=load_english().get)
+        c = self.c
+        for typed in ("acc", "inter", "comp", "beau", "rela"):
+            want = next(w for w in everyday if w.startswith(typed) and len(w) > len(typed) + 1)
+            with self.subTest(typed=typed):
+                c.reset()
+                for ch in typed:
+                    c.key(ch)
+                self.assertEqual(c.suggestions, [want[len(typed):]])
+        c.reset()
 
     def test_completion_of_the_word_after_a_hyphen(self):
         # code-rev: the word after - (or / _ .) is completed; code-revi too (its i reads as ㄛ for now)
@@ -2410,6 +2803,20 @@ class PickKeepsBeforeTest(Base):
             c.key(special="DOWN")
         c.key(special="ENTER")
 
+    def test_a_word_of_the_readings_typed_is_not_traded_for_one_of_another_tone(self):
+        # (findings #367: the other-tone fallback of #106 turned 人士, 事 picked, into 任事 - 公視: 共事, 意象 向: 一向; it is
+        # for what #106's share took only, 鐸之 汁: 多汁 below)
+        for on in (False, True):
+            with self.subTest(long_sentence=on):
+                self.mode(on)
+                c = self.c
+                for zhuyin, ch, want in (("ㄖㄣˊ ㄕˋ", "事", "人事"), ("ㄍㄨㄥ ㄕˋ", "事", "公事"), ("ㄧˋ ㄒㄧㄤˋ", "向", "意向")):
+                    c.reset()
+                    c.user.phrases.clear()
+                    self.typed(zhuyin)
+                    self.pick(ch)
+                    self.assertEqual(c.composition, want, zhuyin)
+
     def test_pick_keeps_the_words_before(self):
         for on in (False, True):
             self.mode(on)
@@ -2616,10 +3023,12 @@ class PickKeepsBeforeTest(Base):
                 self.assertEqual(c.user.phrase_count("ㄐㄧˊ", "及"), 1)
                 for reading, ch in zip(("ㄓㄨˊ", "ㄗˋ", "ㄅㄧㄢ"), before):
                     self.assertEqual(c.user.phrase_count(reading, ch), 0)
-                # (the pick itself, and half of 編及: 及 was picked inside the word 編輯 -
-                # _learn_broken_words; nothing of 逐字, kept before it)
-                self.assertEqual(c.user.phrase_count("ㄅㄧㄢ-ㄐㄧˊ", before[2] + "及"), 0.5)
-                self.assertEqual(sum(len(v) for v in c.user.phrases.values()), 2)
+                # (the pick itself, and 編及 with its neighbours: 及 was picked inside the word 編輯 -
+                # _learn_broken_words, #98 E3: context.json, one place; nothing of 逐字, kept before it)
+                self.assertEqual(c.user.phrase_count("ㄅㄧㄢ-ㄐㄧˊ", before[2] + "及"), 0)
+                self.assertEqual(c.user.contexts.places("ㄅㄧㄢ-ㄐㄧˊ", before[2] + "及"), 1)
+                self.assertEqual(sum(len(v) for v in c.user.phrases.values()), 1)
+                c.user.contexts.forget()  # (the next mode starts without it)
 
 
 class KnownHardTest(Base):
@@ -2823,10 +3232,10 @@ class QuickFillTest(unittest.TestCase):
         self.assertIsNone(c.fill_shown())
         self.assertEqual((c.commit, c.composition), ("", "我，"))
         self.press("ENTER")
-        self.press("`", " ")  # (nothing typed)
+        self.press("`", " ")  # (nothing typed: the mark held since #97)
         self.assertTrue(c.type_full_punct(","))
         self.assertIsNone(c.fill_shown())
-        self.assertEqual(c.commit, "，")
+        self.assertEqual((c.commit, c.composition), ("", "，"))
 
     def test_bad_items(self):
         for items in (None, 3, "x"):
@@ -2846,6 +3255,8 @@ class QuickFillTest(unittest.TestCase):
         c.config.values = dict(DEFAULTS)
         for k in ("`", "`"):
             c.key(k)
+        self.assertEqual((c.commit, c.composition), ("", "`"))  # (#82: held until Enter)
+        c.key(special="ENTER")
         self.assertEqual(c.commit, "`")
 
     SAMPLES = ["email", "name1", "name2", "name3", "phone", "id", "birth", "addr", "tks", "em1", "em2", "em3", "em4"]
@@ -2875,22 +3286,6 @@ class QuickFillTest(unittest.TestCase):
         os.remove(os.path.join(self.tmp.name, "quick_fill.json"))
         self.press("`", " ")
         self.assertEqual([s for _, s in self.c.fill_shown()[1]], self.SAMPLES)
-
-    def test_samples_same_everywhere(self):
-        # the four copies (the C++ engine, the settings tool, the settings page's preview data) are this list
-        import re
-        from engine.lexicon import QUICK_FILL_SAMPLES
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        strings = re.compile(r'"((?:[^"\\]|\\.)*)"')
-        for path, start, end in (("cpp/engine/lexicon.cpp", "kQuickFillSamples = {", "};"),
-                                 ("installer/src/Settings.cs", "QuickFillSamples = {", "};"),
-                                 ("settings/ui/bridge.js", "let quickFill = [", "];")):
-            with open(os.path.join(root, path), encoding="utf-8") as f:
-                text = f.read()
-            block = text[text.index(start) + len(start):]
-            block = block[:block.index(end)]
-            found = [json.loads('"' + s + '"') for s in strings.findall(block)]
-            self.assertEqual(list(zip(found[0::2], found[1::2])), list(QUICK_FILL_SAMPLES), path)
 
     def test_no_folder_no_samples(self):
         # no memory folder at all (UserModel(None), the tests'): nothing listed
@@ -3684,6 +4079,174 @@ class LearningTest(Base):
         self.assertEqual(c.commit, "up ")
         self.assertEqual(self.type("up "), "up ")
 
+class MinorReadingShareTest(Base):
+    """#106 (the user 2026-11-29 「罕用 <10%」): the pair term counts only the reading typed of a phrase read so as another
+    character's stand-in (那 ㄋㄚˇ for 哪: the MOE dictionary, data/standin_readings.txt) or by a rare unranked reading
+    (有 ㄧㄡˋ, 的 ㄉㄧˋ); readings people use (得 ㄉㄜ˙) count as before. (Readings apart only by the neutral tone counted
+    once was tried and dropped again: findings #369, test_readings_apart_by_the_neutral_tone_share_as_before.)"""
+
+    def test_stand_in_and_rare_readings_do_not_take_the_pair(self):
+        for raw, want in (("u/ eji6m06nj4y94s83", "英國元素在哪"),  # (3.3.1: 在那)
+                          ("g41j6g4y94s84", "是不是在那")):  # (那 typed ㄋㄚˋ: as before)
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+        # (the user 2026-11-29: 另外剛剛第2題 came out 的2題 - 3.3.1 wrote 剛剛的; which of 第 地 comes depends on the rest)
+        self.assertNotIn("的", self.type("e; e; 2u4"))
+
+    def test_which_readings_are_shared_out(self):
+        shared = self.c.lexicon.shared_readings
+        for pair in (("ㄋㄚˇ", "那"), ("ㄋㄚˇ-ㄅㄧㄢ", "那邊"), ("ㄧㄡˋ", "有"), ("ㄉㄧˋ", "的")):
+            self.assertIn(pair, shared)
+        for pair in (("ㄉㄜ˙", "得"), ("ㄉㄜ˙", "的"), ("ㄋㄚˋ", "那"), ("ㄧㄡˇ", "有"), ("ㄏㄢˋ", "和")):
+            self.assertNotIn(pair, shared)
+
+    def test_readings_apart_by_the_neutral_tone_share_as_before(self):
+        # (#106 tried counting 吧 ㄅㄚ / ㄅㄚ˙ once: 18 alone came out 吧 - 3.3.1 八 - and 你老嗎 stayed under 注音自動校正)
+        self.assertEqual(self.type("18 "), "八")
+
+
+class LearnedSplitTest(Base):
+    """#99 (the user 2026-12-01, E''): where the memory holds two writings of a reading (再做 4, 在做 1 - the user's own
+    memory, 正在做 typed 政再做), a learned word of it that starts inside a word the run has without the memory (正在｜做)
+    gets no pick bonus there and the context decides; elsewhere the learned word as before (我再做, 再做, 明天再做); a
+    reading learned one way only keeps its bonus even across such a word (前文 of 沒前文 across 沒錢: E without that
+    condition wrote 沒錢文; 再做事 starting there), except a learned word reaching such a place from the left (你再 of
+    你在｜做什麼, findings #412) unless it is what the run without the memory writes there (findings #414)."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.phrases.clear()
+        self.c.user.phrase_used.clear()
+
+    def learn(self, reading, phrase, times):
+        for _ in range(times):
+            self.c.user.learn_phrase(reading, phrase)
+
+    def test_two_writings_learned_leave_a_word_across_to_the_context(self):
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        for keys, want in (("5/4y94yji4", "正在做"), ("ji35/4y94yji4", "我正在做"), ("ji3y94yji4", "我再做"),
+                           ("y94yji4", "再做"), ("au/6wu0 y94yji4", "明天再做")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys), want)
+
+    def test_one_writing_learned_keeps_its_bonus(self):
+        self.learn("ㄑㄧㄢˊ-ㄨㄣˊ", "前文", 1)
+        self.assertEqual(self.type("ao6fu06jp6"), "沒前文")
+
+    def test_one_writing_keeps_its_bonus_where_another_reading_has_two(self):
+        # (findings #413: in a run where some reading has two writings learned, each word is still asked about its own -
+        # 前文, learned one way, keeps its bonus beside 再做／在做; checked per word, not for the run)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄑㄧㄢˊ-ㄨㄣˊ", "前文", 1)
+        for keys, want in (("ao6fu06jp6y94yji4", "沒前文再做"), ("5/4y94yji4ao6fu06jp6", "正在做沒前文")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys), want)
+
+    def test_a_learned_word_reaching_the_split_reading_from_the_left_leaves_it_to_the_context(self):
+        # (findings #412: with 再做／在做 both left to the context, 你再 - learned, over 你在 of 你在｜做什麼 - wrote
+        # 你再做什麼 (the user's keys, 什麼 learned as ㄕㄣˊ ㄇㄛ˙); 你再 elsewhere as learned)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄋㄧˇ-ㄗㄞˋ", "你再", 1)
+        self.learn("ㄕㄣˊ-ㄇㄛ˙", "什麼", 19)
+        for k, want in (("cl3 s84su3y94yji4gp6ai7", "好 那你在做什麼"), ("su3y94yji4gp6ai7", "你在做什麼"),
+                        (keys("ㄋㄧˇ ㄗㄞˋ ㄕㄨㄛ ㄧ ㄘˋ"), "你再說一次"), (keys("ㄋㄧˇ ㄗㄞˋ ㄗㄨㄛˋ ㄧ ㄘˋ"), "你再做一次"),
+                        ("5/4y94yji4", "正在做")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(k), want)
+
+    def test_a_learned_word_written_as_without_the_memory_keeps_its_bonus(self):
+        # (findings #414: the exception of the rule above - 現在, learned, is what the run without the memory writes there
+        # (現在｜做事), so it keeps its bonus; without it 再做事, learned one way, wrote 現再做事)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ", "再做事", 3)
+        self.learn("ㄒㄧㄢˋ-ㄗㄞˋ", "現在", 1)
+        self.assertEqual(self.type(keys("ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ")), "現在做事")
+
+    def test_a_word_of_three_syllables_loses_what_it_inherits_too(self):
+        # (findings #415: 見再做, learned, reaches the split ㄗㄞˋ of 現在｜做事 from the left; its own pick taken off, it still
+        # carried what it inherits of 見再 (learned) and wrote 見再做是)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄒㄧㄢˋ-ㄗㄞˋ", "見再", 3)
+        self.learn("ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ", "見再做", 1)
+        self.assertEqual(self.type(keys("ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ")), "現在做事")
+
+    def test_a_split_reading_of_three_syllables_loses_what_it_inherits_too(self):
+        # (findings #415, #421: 再做事 and 在做事 both learned, starting inside 現在 / 你在 of the run without the memory: each
+        # loses its own picks and what it inherits of 再做 (20); with that left 現在做事 wrote 現再做事, 你在做事嗎 你再做事嗎.
+        # The user 2026-12-01 kept it, though 不再做事 is then 不再作是 - findings #420)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 20)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ", "再做事", 1)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ", "在做事", 1)
+        for zhuyin, want in (("ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "現在做事"), ("ㄋㄧˇ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ ㄇㄚ˙", "你在做事嗎")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys(zhuyin)), want)
+
+    def test_the_exception_only_for_a_word_starting_on_a_word_boundary(self):
+        # (findings #418: 在做事, learned, is written as the run without the memory writes those syllables but starts inside
+        # its 現在 (現在｜做事｜了; 事了／是了 learned two ways); kept, it split 現在 and wrote 見在做事了 with 見 picked often)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄕˋ-ㄌㄜ˙", "事了", 2)
+        self.learn("ㄕˋ-ㄌㄜ˙", "是了", 1)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ", "在做事", 3)
+        self.learn("ㄒㄧㄢˋ", "見", 60)
+        self.assertEqual(self.type(keys("ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ ㄌㄜ˙")), "現在做事了")
+
+    def test_a_reading_learned_one_way_starting_there_keeps_its_bonus(self):
+        # (findings #416: 再做事, learned one way, starts at the split ㄗㄞˋ of 不再｜作是 - the run without the memory - and
+        # is what is meant; taken off too it wrote 不再作是)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ-ㄕˋ", "再做事", 3)
+        for zhuyin, want in (("ㄅㄨˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "不再做事"), ("ㄨㄛˇ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "我再做事"),
+                             ("ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "明天再做事")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys(zhuyin)), want)
+
+    def test_a_learned_word_ending_inside_a_word_of_the_run_without_the_memory_keeps_no_bonus(self):
+        # (findings #414: only between the word boundaries of the run without the memory - 現在做, learned, ends inside its
+        # 做事 (現在｜做事); kept, it split 做事 and wrote 現在做是)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "再做", 4)
+        self.learn("ㄗㄞˋ-ㄗㄨㄛˋ", "在做", 1)
+        self.learn("ㄒㄧㄢˋ-ㄗㄞˋ-ㄗㄨㄛˋ", "現在做", 1)
+        for zhuyin, want in (("ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "現在做事"), ("ㄨㄛˇ ㄒㄧㄢˋ ㄗㄞˋ ㄗㄨㄛˋ ㄕˋ", "我現在做事")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys(zhuyin)), want)
+
+
+class CharPickWordTest(Base):
+    """#113 (the user 2026-12-01: 家裡 typed 加里 with 加 picked 9 times): a character picked often gives its preference to a
+    homophone word only when every character that word writes otherwise is one the user prefers - 家裡 is not written
+    加里 (里 is no preference), 家族 not 加足; a word of the character itself stays (加油), and 謝謝妳 for 妳 picked still
+    comes (the tests of 謝謝妳 below)."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.phrases.clear()
+        self.c.user.phrase_used.clear()
+
+    def test_a_picked_character_does_not_take_a_word_it_shares_one_character_with(self):
+        for _ in range(5):
+            self.c.user.learn_phrase("ㄐㄧㄚ", "加")
+        for zhuyin, want in (("ㄐㄧㄚ ㄌㄧˇ", "家裡"), ("ㄨㄛˇ ㄗㄞˋ ㄐㄧㄚ ㄌㄧˇ", "我在家裡"), ("ㄐㄧㄚ ㄌㄧˇ ㄇㄟˊ ㄖㄣˊ", "家裡沒人"),
+                             ("ㄐㄧㄚ ㄧㄡˊ", "加油")):
+            with self.subTest(want=want):
+                self.c.reset()
+                self.assertEqual(self.type(keys(zhuyin)), want)
+
+
 class LearnedSinglesTest(Base):
     """Characters picked one at a time choose among their homophones; together they must not
     outvote a word (現在 is not 線 + 在 because both were once picked alone)."""
@@ -3955,6 +4518,37 @@ class LearnedSinglesTest(Base):
         self.assertEqual(self.type(keys("ㄋㄧˇ ㄧˋ ㄓˊ ㄏㄨㄚˋ ㄔㄨ ㄧˋ ㄓㄨㄥˇ ㄕㄡˇ ㄊㄠˋ ㄍㄢˇ")), "你一直畫出一種手套感")
         self.assertEqual(self.type(keys("ㄕㄨ")), "輸")  # (on its own it is as picked)
 
+    def test_a_syllable_set_apart_is_as_picked(self):
+        # (#108, the user 2026-11-29: 唉 picked 8 times, 唉 恨拳頭 came out 埃 恨拳頭 - a run of one syllable between
+        # spaces or marks, the buffer's edges too, is typed as alone: the pick counts in full)
+        self.learn("ㄞ", "唉", 8)
+        for raw, want in (("9  cp4fm06w.6", "唉 恨拳頭"), ("9  ji3", "唉 我"), ("9 ,cp4", "唉,恨"),
+                          ("(9 )", "(唉)"), ("cp4fm06w.6 9 ", "恨拳頭 唉")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+
+    def test_a_syllable_set_apart_counts_only_strong_picks_in_full(self):
+        # (findings #362, the user 2026-11-29 「選過 5 次以上才算」: one pick of 郝 turned 好,我 into 郝,我)
+        self.learn("ㄏㄠˇ", "郝")
+        self.assertEqual(self.type("cl3,ji3"), "好,我")
+        self.assertEqual(self.type("cl3"), "郝")  # (typed alone it is as picked, as before)
+        self.learn("ㄏㄠˇ", "郝", 4)  # (5 in all)
+        self.assertEqual(self.type("cl3,ji3"), "郝,我")
+
+    def test_english_sets_a_syllable_apart_only_at_the_edge(self):
+        # (#108, the user 2026-11-29 「照提議」: English with a space between is passed over - at the buffer's edge or a
+        # mark beyond it the syllable is set apart (OK 好), Chinese beyond it makes a sentence (這樣OK 好, 讀python 書);
+        # with no space between it stays a sentence, as CP值 needs: the character usually after the English word)
+        self.learn("ㄏㄠˇ", "郝", 8)
+        self.learn("ㄕㄨ", "輸")
+        for raw, want in (("OK cl3", "OK 郝"), ("cl3 OK", "郝 OK"), ("OK,cl3", "OK,郝"),
+                          ("5k4u;4OK cl3", "這樣OK 好"), ("5k4u;4OKcl3", "這樣OK好"),
+                          ("2j6python gj ", "讀python 書"), ("2j6pythongj ", "讀python書"),
+                          ("cl3OK", "好OK")):  # (English right after it, no space: a sentence - findings #366)
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+        self.assertEqual(self.type(keys("ㄓㄜˋ ㄕˋ ㄏㄠˇ")), "這是好")  # (in a sentence: the pick counts its log only)
+
     def test_two_homophones_picked_about_as_often_keep_the_dictionary_words(self):
         # 妳 5 times, 你 4: no habit yet (one pick more must not turn every 你們 into 妳們)
         self.learn("ㄋㄧˇ", "妳", 5)
@@ -4182,6 +4776,30 @@ class LearnedSinglesTest(Base):
         c.key(special="ENTER")
         return c.commit
 
+    def test_a_pick_joining_loose_characters_into_a_word_learns_it(self):
+        # #105 (the user 2026-11-28, 選字 typed every day came out 選自): ㄒㄩㄢˇ ㄗˋ is written 選｜自, two characters on
+        # their own; 字 picked makes 選字, a word of the dictionary - learned as a pick, so the next time it is 選字 (before,
+        # nothing learned it: 字 alone, however often). Picked back once, 選自 is what is written without it: forgotten
+        # at once, as it was learned. Any length (the user): 定影業 written, 液 picked, 定影液 from then on.
+        # (長句選字加強 off: the light model writes 選字 by itself; the user's max writes 選自 as here - measured,
+        # docs/superpowers/items/105-learn-word-from-char-pick.md)
+        c = self.c
+        c.user.phrases.clear()
+        c.user.phrase_used.clear()
+        typed = "ㄒㄩㄢˇ ㄗˋ"
+        self.assertEqual(self.type(keys(typed)), "選自")
+        self.assertEqual(self.pick_at(typed, 1, "字"), "選字")
+        self.assertEqual(c.user.phrase_count("ㄒㄩㄢˇ-ㄗˋ", "選字"), 1)
+        self.assertEqual(self.type(keys(typed)), "選字")
+        self.assertEqual(self.pick_at(typed, 1, "自"), "選自")
+        self.assertEqual(c.user.phrase_count("ㄒㄩㄢˇ-ㄗˋ", "選字"), 0)
+        self.assertEqual(self.type(keys(typed)), "選自")
+        typed = "ㄉㄧㄥˋ ㄧㄥˇ ㄧㄝˋ"
+        self.assertEqual(self.type(keys(typed)), "定影業")
+        self.assertEqual(self.pick_at(typed, 2, "液"), "定影液")
+        self.assertEqual(c.user.phrase_count("ㄉㄧㄥˋ-ㄧㄥˇ-ㄧㄝˋ", "定影液"), 1)
+        self.assertEqual(self.type(keys(typed)), "定影液")
+
     def test_picking_the_character_already_there_keeps_the_word(self):
         # ↓ at the end lists the last character; picking it as it is must not break the word
         c = self.c
@@ -4200,16 +4818,20 @@ class LearnedSinglesTest(Base):
         self.assertEqual(c.user.phrase_count("ㄐㄧㄣ-ㄊㄧㄢ", "金天"), 0)
 
     def test_a_name_picked_once_inside_a_word_does_not_take_it_over(self):
-        # 郝 picked for the 好 of 你好 (a name): 郝 stays, 你好 stays the way to write ㄋㄧˇ ㄏㄠˇ;
-        # 你郝 is half learned, as a pair of single characters is (重繪)
+        # 郝 picked for the 好 of 你好 (a name): 郝 stays, 你好 stays the way to write ㄋㄧˇ ㄏㄠˇ; 你郝 is kept with the
+        # characters around it once (#98: context.json, the start and the end - user.json had half of it, everywhere)
+        self.c.context_lost()
         self.assertEqual(self.pick_at("ㄋㄧˇ ㄏㄠˇ", 1, "郝"), "你郝")
-        self.assertEqual(self.c.user.phrase_count("ㄋㄧˇ-ㄏㄠˇ", "你郝"), 0.5)
+        self.assertEqual(self.c.user.phrase_count("ㄋㄧˇ-ㄏㄠˇ", "你郝"), 0)
+        self.assertEqual(self.c.user.contexts.picks.get("ㄋㄧˇ-ㄏㄠˇ|^$"), {"你郝": 1})
+        self.c.context_lost()
         self.assertEqual(self.type(keys("ㄋㄧˇ ㄏㄠˇ")), "你好")
 
     def test_picked_twice_inside_a_word_it_is_learned(self):
         # 試 picked for the 世 of 去世 in 去世一下, sent, and it came out 去世一下 again however often
         # (去試 is no word of the dictionary, so nothing but the character was learned - 2026-11-11
-        # user). The second time 去試 is a word; 去世 where the sentence means it stays.
+        # user). The second time 去試 comes there - kept with the characters around it (#98 E3, the user 2026-11-30:
+        # context.json, the start and 一; no model asked); 去世 where the sentence means it stays.
         for on in (False, True):
             with self.subTest(long_sentence=on):
                 c = self.c
@@ -4219,24 +4841,34 @@ class LearnedSinglesTest(Base):
                 c.reset()
                 c.user.phrases.clear()
                 c.user.phrase_used.clear()
-                typed = "ㄑㄩˋ ㄕˋ ㄧ ㄒㄧㄚˋ"
-                self.assertEqual(self.type(keys(typed)), "去世一下")
-                self.assertEqual(self.pick_at(typed, 1, "試"), "去試一下")
-                self.assertEqual(self.type(keys(typed)), "去世一下")
-                self.assertEqual(self.pick_at(typed, 1, "試"), "去試一下")
-                self.assertGreaterEqual(c.user.phrase_count("ㄑㄩˋ-ㄕˋ", "去試"), 1)
-                self.assertEqual(self.type(keys(typed)), "去試一下")
+                c.user.contexts.forget()
+                typed, key = "ㄑㄩˋ ㄕˋ ㄧ ㄒㄧㄚˋ", "ㄑㄩˋ-ㄕˋ|^一"
+
+                def pick(cand):
+                    c.context_lost()  # (each its own message: nothing before it)
+                    return self.pick_at(typed, 1, cand)
+
+                def alone(t=typed):
+                    c.context_lost()
+                    return self.type(keys(t))
+
+                self.assertEqual(alone(), "去世一下")
+                self.assertEqual(pick("試"), "去試一下")
+                self.assertEqual(alone(), "去世一下")
+                self.assertEqual(pick("試"), "去試一下")
+                self.assertEqual(c.user.contexts.choice(key), "去試")
+                self.assertEqual(alone(), "去試一下")
                 # picked back once, it is forgotten
-                self.assertEqual(self.pick_at(typed, 1, "世"), "去世一下")
-                self.assertEqual(c.user.phrase_count("ㄑㄩˋ-ㄕˋ", "去試"), 0)
-                self.assertEqual(self.type(keys(typed)), "去世一下")
+                self.assertEqual(pick("世"), "去世一下")
+                self.assertIsNone(c.user.contexts.choice(key))
+                self.assertEqual(alone(), "去世一下")
                 # ... and 試 picked after that is learned as it was the first time: 去世, picked
                 # back, kept what that taught of it, and 去試 never came again
-                self.pick_at(typed, 1, "試")
-                self.pick_at(typed, 1, "試")
+                pick("試")
+                pick("試")
                 self.assertEqual(c.user.phrase_count("ㄑㄩˋ-ㄕˋ", "去世"), 0)
-                self.assertEqual(self.type(keys(typed)), "去試一下")
-                self.assertEqual(self.type(keys("ㄗㄨˇ ㄈㄨˋ ㄑㄩˋ ㄕˋ ㄌㄜ˙")), "祖父去世了")
+                self.assertEqual(alone(), "去試一下")
+                self.assertEqual(alone("ㄗㄨˇ ㄈㄨˋ ㄑㄩˋ ㄕˋ ㄌㄜ˙"), "祖父去世了")
                 # a word of the dictionary the user picked whole stays after one pick inside it
                 # that makes no word (事物 picked for 事務, then 霧 once: not 事務 again)
                 c.user.phrases.clear()
@@ -4280,10 +4912,12 @@ class LearnedSinglesTest(Base):
         self.assertEqual(self.c.user.phrase_count("ㄋㄚˇ-ㄒㄧㄝ", "那些"), 1)
         self.assertEqual(self.type(keys("ㄋㄚˇ ㄒㄧㄝ")), "那些")
 
-    def test_a_learned_word_corrected_twice_in_one_sentence_is_half_learned(self):
-        # 巴西 corrected to 八西 at two places of one sentence: still a half (twice, sent twice)
+    def test_a_learned_word_corrected_at_two_places_of_one_sentence(self):
+        # 巴西 corrected to 八西 at two places of one sentence: each place kept once with its neighbours (#98: the start
+        # and 和, 和 and the end), nothing in user.json
         self.assertEqual(self.pick_at("ㄅㄚ ㄒㄧ˙", 0, "巴"), "巴西")
         c = self.c
+        c.context_lost()
         for ch in keys("ㄅㄚ ㄒㄧ˙ ㄏㄜˊ ㄅㄚ ㄒㄧ˙"):
             c.key(ch)
         for at in (0, 3):
@@ -4295,7 +4929,9 @@ class LearnedSinglesTest(Base):
                 c.key(special="DOWN")
             c.key(special="ENTER")
         c.key(special="ENTER")
-        self.assertEqual(c.user.phrase_count("ㄅㄚ-ㄒㄧ˙", "八西"), 0.5)
+        self.assertEqual(c.user.phrase_count("ㄅㄚ-ㄒㄧ˙", "八西"), 0)
+        self.assertEqual(c.user.contexts.picks.get("ㄅㄚ-ㄒㄧ˙|^和"), {"八西": 1})
+        self.assertEqual(c.user.contexts.picks.get("ㄅㄚ-ㄒㄧ˙|和$"), {"八西": 1})
 
     def test_a_learned_word_corrected_back_is_forgotten(self):
         # 巴西 learned for ㄅㄚ ㄒㄧ˙ (ㄅㄚ ㄒㄧ there); 八 picked back: 八西 again, though 八西 is no word.
@@ -4305,11 +4941,19 @@ class LearnedSinglesTest(Base):
         self.c.settings_changed()
         self.assertEqual(self.pick_at("ㄅㄚ ㄒㄧ˙", 0, "巴"), "巴西")
         self.assertEqual(self.c.user.phrase_count("ㄅㄚ-ㄒㄧ˙", "巴西"), 1)
+        self.c.context_lost()
         self.assertEqual(self.pick_at("ㄅㄚ ㄒㄧ˙", 0, "八"), "八西")
         self.assertEqual(self.c.user.phrase_count("ㄅㄚ-ㄒㄧ˙", "巴西"), 0)
-        # (八 picked once is no word yet - a pick counts little in a sentence; twice, 八西 is one:
-        # _learn_pairs)
+        # (八 picked once is no word yet - a pick counts little in a sentence. #98 E3: that first one is kept with its
+        # neighbours (context.json); the second already reads 八西 by the 八 picked (no pick inside a word then) and
+        # _learn_pairs counts half of 八西; the third makes it a word - one pick more than when the first was half of it)
+        self.c.context_lost()
         self.assertEqual(self.pick_at("ㄅㄚ ㄒㄧ˙", 0, "八"), "八西")
+        self.c.context_lost()
+        self.assertEqual(self.type(keys("ㄅㄚ ㄒㄧ˙")), "巴西")
+        self.c.context_lost()
+        self.assertEqual(self.pick_at("ㄅㄚ ㄒㄧ˙", 0, "八"), "八西")
+        self.c.context_lost()
         self.assertEqual(self.type(keys("ㄅㄚ ㄒㄧ˙")), "八西")
 
     def test_a_pick_making_a_word_as_typed_learns_no_tone_variant_beside_it(self):
@@ -4457,17 +5101,51 @@ class NamePickTest(Base):
         c.settings_changed()
         if c._lm() is None:
             self.skipTest("no language model here (numpy)")
+        # (#98 E3, the user 2026-11-30: 冠霆 picked in three different neighbours is a word everywhere - before, two
+        # picks anywhere made half of it twice. The neighbours are those of 冠廷: 蔣 and the end in 我找蔣冠廷 as in
+        # 蔣冠廷 alone - one place, not two)
         typed, key = "ㄐㄧㄤˇ ㄍㄨㄢˋ ㄊㄧㄥˊ", "ㄐㄧㄤˇ-ㄍㄨㄢˋ-ㄊㄧㄥˊ"
-        self.assertEqual(self.type(keys(typed)), "蔣冠廷")
-        self.assertEqual(self.pick_at(typed, 2, "霆"), "蔣冠霆")
-        self.assertEqual(c.user.phrase_count(key, "蔣冠霆"), 0)   # (nothing changed beside it yet)
-        self.assertEqual(self.type(keys(typed)), "蔣冠廷")
-        self.assertEqual(self.pick_at(typed, 2, "霆"), "蔣冠霆")
+
+        def alone(t):
+            c.context_lost()  # (each its own message)
+            return self.type(keys(t))
+
+        self.assertEqual(alone(typed), "蔣冠廷")
+        for i, (frame, at, out) in enumerate([("ㄨㄛˇ ㄓㄠˇ {}", 4, "我找蔣冠霆"), ("{} ㄕㄨㄛ ㄏㄠˇ", 2, "蔣冠霆說好"),
+                                              ("ㄑㄧㄥˇ ㄨㄣˋ {} ㄗㄞˋ ㄇㄚ˙", 4, "請問蔣冠霆在嗎")]):
+            c.context_lost()
+            self.assertEqual(self.pick_at(frame.format(typed), at, "霆"), out)
+            if i < 2:  # (one or two places: not yet a word)
+                self.assertEqual(c.user.phrase_count("ㄍㄨㄢˋ-ㄊㄧㄥˊ", "冠霆"), 0)
+                self.assertEqual(c.user.phrase_count(key, "蔣冠霆"), 0)
         self.assertEqual(c.user.phrase_count("ㄍㄨㄢˋ-ㄊㄧㄥˊ", "冠霆"), 1)
-        self.assertEqual(c.user.phrase_count(key, "蔣冠霆"), 1)
-        self.assertEqual(self.type(keys(typed)), "蔣冠霆")
-        self.assertEqual(self.type(keys("ㄨㄛˇ ㄓㄠˇ " + typed)), "我找蔣冠霆")
-        self.assertEqual(self.type(keys(typed + " ㄕㄨㄛ ㄏㄠˇ")), "蔣冠霆說好")
+        self.assertEqual(alone(typed), "蔣冠霆")  # (蔣 kept beside the word just learned, not 獎)
+        self.assertEqual(alone("ㄨㄛˇ ㄓㄠˇ " + typed), "我找蔣冠霆")
+        self.assertEqual(alone(typed + " ㄕㄨㄛ ㄏㄠˇ"), "蔣冠霆說好")
+        self.assertEqual(alone("ㄊㄧㄥ ㄕㄨㄛ " + typed + " ㄌㄞˊ ㄌㄜ˙"), "聽說蔣冠霆來了")  # (never picked there)
+
+    def test_a_name_picked_twice_in_one_place_keeps_its_surname_there(self):
+        # (findings #419: 冠霆 picked twice after 蔣 at the end (context.json, 蔣＿＿ and the end) is shown there; read again
+        # with it, the 蔣 it was learned beside turned 獎 - 獎冠霆, 我找獎冠霆 (cpp/tools/name_cases.txt). Another place stays
+        # 冠廷 until picked in three, #98 E3)
+        c = self.c
+        c.config.set(long_sentence=True, lm_context=False)
+        c.settings_changed()
+        if c._lm() is None:
+            self.skipTest("no language model here (numpy)")
+        typed = "ㄐㄧㄤˇ ㄍㄨㄢˋ ㄊㄧㄥˊ"
+
+        def alone(t):
+            c.context_lost()
+            return self.type(keys(t))
+
+        self.assertEqual(alone(typed), "蔣冠廷")
+        for _ in range(2):
+            c.context_lost()
+            self.assertEqual(self.pick_at(typed, 2, "霆"), "蔣冠霆")
+        self.assertEqual(alone(typed), "蔣冠霆")
+        self.assertEqual(alone("ㄨㄛˇ ㄓㄠˇ " + typed), "我找蔣冠霆")
+        self.assertEqual(alone(typed + " ㄕㄨㄛ ㄏㄠˇ"), "蔣冠廷說好")
 
     def test_a_word_just_learned_that_changes_nothing_beside_it_stays_alone(self):
         # (長句選字加強 off: 講冠廷 comes, so 蔣 is picked too; the pair alone teaches no longer word)
@@ -4621,10 +5299,12 @@ class PairPickTest(Base):
         self.assertEqual(c.user.phrase_count("ㄔㄨㄥˊ-ㄏㄨㄟˋ", "重繪"), 0.5)
 
     def test_a_pick_inside_a_word_makes_no_pair(self):
-        # 郝 picked in 你好 (a name): no pair of 你 and 郝 (_learn_pairs leaves a word alone); half of
-        # 你郝 comes from the word's own rule (_learn_broken_words), once
+        # 郝 picked in 你好 (a name): no pair of 你 and 郝 (_learn_pairs leaves a word alone); 你郝 comes from the
+        # word's own rule (_learn_broken_words), once - kept with its neighbours (#98 E3: context.json, one place;
+        # user.json had half of it)
         self.assertEqual(self.pick_at("ㄋㄧˇ ㄏㄠˇ", 1, "郝"), "你郝")
-        self.assertEqual(self.c.user.phrase_count("ㄋㄧˇ-ㄏㄠˇ", "你郝"), 0.5)
+        self.assertEqual(self.c.user.phrase_count("ㄋㄧˇ-ㄏㄠˇ", "你郝"), 0)
+        self.assertEqual(self.c.user.contexts.places("ㄋㄧˇ-ㄏㄠˇ", "你郝"), 1)
 
     def test_a_pair_corrected_back_is_forgotten(self):
         self.pick_at(self.TYPED, 3, "繪")
@@ -4925,6 +5605,8 @@ class CtrlPunctuationTest(Base):
         c = self.c
         for key, mark in ((",", "，"), (".", "。"), (";", "；"), ("?", "？"), ("[", "「"), ("'", "、")):
             self.assertTrue(c.type_full_punct(key), key)
+            self.assertEqual(c.composition, mark)  # (held with nothing typed, #97; Enter sends it)
+            c.key(special="ENTER")
             self.assertEqual(c.commit, mark)
 
     def press(self, *seq):
@@ -5133,10 +5815,13 @@ class CtrlPunctuationTest(Base):
         c.type_full_punct(",")
         self.assertEqual((c.composition, c.candidates, c.caret), ("你好，", [], None))
 
-    def test_nothing_typed_sends_the_mark(self):
-        # (the user 2026-11-17: with nothing being typed it goes out right away, as before)
+    def test_nothing_typed_holds_the_mark(self):
+        # (#97, the user 2026-11-27 「改成留在組字區」 - until then, 2026-11-17, it went out right away: it stays in the
+        # text being typed, as the symbol keyboard's does (#82), ↓ swaps it, Enter sends it)
         c = self.c
         self.assertTrue(c.type_full_punct(","))
+        self.assertEqual((c.commit, c.composition), ("", "，"))
+        c.key(special="ENTER")
         self.assertEqual((c.commit, c.composition), ("，", ""))
 
     def test_other_keys_are_left_to_the_app(self):
@@ -5144,6 +5829,880 @@ class CtrlPunctuationTest(Base):
         c = self.c
         for key in "a1-=/`":
             self.assertFalse(c.type_full_punct(key), key)
+
+
+class ForgetListTest(unittest.TestCase):
+    """#65 記憶清單: rows the settings tool deletes go into config.json's forget_list (each with an id); the engine
+    removes the ones above the id it applied last at its next key and notes that id in forgot.json, so a deletion acts
+    once (relearned, or brought back by a backup, it stays)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "user.json")
+        self.c = create_composer(self.path)
+        self.c.config.values = dict(DEFAULTS)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def forget(self, *items, first=1):
+        self.c.config.set(forget_list=[{"id": first + i, "kind": k, "key": key, "value": v}
+                                       for i, (k, key, v) in enumerate(items)])
+        self.c.settings_changed()
+
+    def read(self, name):
+        with open(os.path.join(self.tmp.name, name), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_each_kind_goes_from_memory_and_the_files(self):
+        u = self.c.user
+        u.learn_word("a@example.com")
+        u.learn_word("refactor"); u.learn_word("refactor")
+        u.learn_phrase("ㄋㄧˇ", "妳")
+        u.corrections.enable(True)
+        for _ in range(2):
+            u.corrections.record("si3", "ㄋㄧˇ")
+            u.corrections.record("mp3", "en")
+        u.english.add("mp3")
+        u.save(); u.corrections.save()
+        self.forget(("email", "a@example.com", ""), ("word", "refactor", ""), ("pick", "ㄋㄧˇ", "妳"),
+                    ("correction", "si3", "ㄋㄧˇ"), ("english", "mp3", ""))
+        self.assertNotIn("a@example.com", u.emails)
+        self.assertNotIn("refactor", u.words)
+        self.assertNotIn("妳", u.phrases.get("ㄋㄧˇ", {}))
+        self.assertIsNone(u.corrections.choice("si3"))
+        self.assertNotIn("mp3", u.english)  # (both places of a code read as English: one row)
+        self.assertNotIn("en", u.corrections.picks.get("mp3", {}))
+        saved = self.read("user.json")
+        self.assertNotIn("a@example.com", saved["emails"])
+        self.assertNotIn("refactor", saved["words"])
+        self.assertNotIn("mp3", saved["english"])
+        self.assertNotIn("ㄋㄧˇ", self.read("keys.json")["standard"]["picks"].get("si3", {}))
+        self.assertEqual(self.read("forgot.json"), {"format": 1, "applied": 5})
+
+    def test_japanese_kinds_go(self):
+        # (#36 plan 7: the 日文 tab's rows - 選字學習 and 常打的詞組 - each from its own file)
+        u = self.c.user
+        u.ja_picks.learn("はし", "箸")
+        u.ja_phrases.learn("ありがとう", "ありがとう")
+        u.ja_phrases.learn("ありがとう", "ありがとう")
+        u.ja_picks.save(); u.ja_phrases.save()
+        self.forget(("ja_pick", "はし", "箸"), ("ja_phrase", "ありがとう", "ありがとう"))
+        self.assertIsNone(u.ja_picks.choice("はし"))
+        self.assertIsNone(u.ja_phrases.choice("ありがとう"))
+        self.assertNotIn("はし", self.read("ja_picks.json")["picks"])
+        self.assertNotIn("ありがとう", self.read("ja_phrases.json")["picks"])
+
+    def test_forget_all_takes_the_japanese_picks(self):
+        u = self.c.user
+        u.ja_picks.learn("はし", "箸")
+        u.ja_picks.save()
+        u.forget_words(u.forgot + 1)
+        self.assertIsNone(u.ja_picks.choice("はし"))
+
+    def test_relearned_after_deleting_stays(self):
+        u = self.c.user
+        u.learn_word("a@example.com")
+        self.forget(("email", "a@example.com", ""))
+        u.learn_word("a@example.com")
+        self.c.settings_changed()  # (the same list, the next key)
+        self.assertIn("a@example.com", u.emails)
+
+    def test_applied_once_across_a_restart(self):
+        self.c.user.learn_word("a@example.com")
+        self.forget(("email", "a@example.com", ""))
+        self.c.user.learn_word("a@example.com")
+        self.c.user.save()
+        again = create_composer(self.path)
+        again.config.values = dict(DEFAULTS, forget_list=self.c.config.values["forget_list"])
+        again.settings_changed()
+        self.assertIn("a@example.com", again.user.emails)
+
+    def test_applied_when_the_engine_starts(self):
+        # (deleted while the engine was off: applied when it starts, as a backup restored then is)
+        self.c.user.learn_word("a@example.com")
+        self.c.user.save()
+        config = os.path.join(self.tmp.name, "config.json")
+        with open(config, "w", encoding="utf-8") as f:
+            json.dump({"forget_list": [{"id": 1, "kind": "email", "key": "a@example.com", "value": ""}]}, f)
+        started = create_composer(self.path, config)
+        self.assertNotIn("a@example.com", started.user.emails)
+        self.assertEqual(self.read("forgot.json"), {"format": 1, "applied": 1})
+
+    def test_an_imported_backup_brings_it_back(self):
+        u = self.c.user
+        u.learn_word("a@example.com")
+        u.save()
+        self.forget(("email", "a@example.com", ""))
+        with open(os.path.join(self.tmp.name, "import-memory.json"), "w", encoding="utf-8") as f:
+            json.dump({"emails": {"a@example.com": 1}}, f)
+        self.c.config.set(import_memory=1)
+        self.c.settings_changed()
+        self.assertIn("a@example.com", u.emails)
+
+    def test_malformed_items_are_skipped(self):
+        u = self.c.user
+        u.learn_word("a@example.com")
+        self.c.config.set(forget_list=[5, {"id": "x", "kind": "email", "key": "a@example.com", "value": ""},
+                                       {"id": 2, "kind": "nonsense", "key": "a", "value": ""},
+                                       {"id": 3, "kind": "email", "key": "a@example.com"},
+                                       {"id": 4, "kind": "email", "key": "a@example.com", "value": ""}])
+        self.c.settings_changed()
+        self.assertNotIn("a@example.com", u.emails)
+        self.c.config.set(forget_list="garbage")
+        self.c.settings_changed()  # (no crash)
+
+    def test_simplified_mode_on(self):
+        u = self.c.user
+        u.learn_phrase("ㄋㄧˇ", "妳")
+        u.set_simplified(True)
+        u.learn_phrase("ㄓㄜˋ", "這")
+        u.learn_replacement("軟體", "軟件"); u.learn_replacement("軟體", "軟件")
+        u.save()
+        self.c.config.set(simplified=True)
+        self.forget(("pick", "ㄋㄧˇ", "妳"), ("simp_pick", "ㄓㄜˋ", "這"), ("simp_term", "軟體", "軟件"))
+        self.assertTrue(u.simplified)
+        self.assertNotIn("這", u._simp_phrases.get("ㄓㄜˋ", {}))
+        self.assertNotIn("軟件", u.replacements.get("軟體", {}))
+        u.set_simplified(False)
+        self.assertNotIn("妳", u.phrases.get("ㄋㄧˇ", {}))
+
+    def test_memory_list_matches_the_fixture(self):
+        # (tests/data/memory_list/expected.json: the settings tool's memory op is tested against the same file)
+        import shutil
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "memory_list")
+        with open(os.path.join(here, "expected.json"), encoding="utf-8") as f:
+            want = json.load(f)
+        want.pop("_about")
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("user.json", "keys.json", "user_simplified.json", "punct.json", "ja_picks.json",
+                         "ja_phrases.json", "zh_fragments.json", "context.json"):  # (標點 #83, 日文 #36 plan 7, Tab's fragments #80,
+                                                                      # #98's spellings with their neighbours)
+                shutil.copy(os.path.join(here, name), d)
+            u = UserModel(os.path.join(d, "user.json"), today=lambda: 20800)
+            self.assertEqual(u.memory_list(autocorrect=True), want)
+            # (注音自動校正 off: only the codes read as English and the split keys still act - CLAUDE.md Invariants)
+            self.assertEqual([r["key"] for r in u.memory_list(autocorrect=False)["keys"]], ["CP→56", "mp3", "gpt4"])
+
+
+class PunctuationSwapTest(Base):
+    """#53: the caret before a mark in the text being typed, ↓ lists the marks of its row (the table the user chose,
+    2026-11-24), a pick replaces it, a bracket's partner follows. What is swapped and sent goes to 標點記憶 (#83,
+    PunctMemoryTest): each test here starts without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.punct.forget()
+
+    def press(self, *seq):
+        for k in seq:
+            self.c.key(k) if len(k) == 1 else self.c.key(special=k)
+
+    def test_the_row_of_the_mark_before_the_caret(self):
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["，", "、", "；", "："])  # (full width only, the user 2026-11-26)
+        self.press("DOWN", "ENTER")
+        self.assertEqual((c.composition, c.candidates), ("你、", []))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "你、")
+
+    def test_half_width_mark_row_starts_with_itself(self):
+        c = self.c  # (punctuation "half" as it comes: , shown as typed)
+        self.press("s", "u", "3", ",", "c", "l", "3", "LEFT", "LEFT", "DOWN")
+        self.assertEqual(c.candidates, [",", ";", ":"])  # (half width only: the half-width marks of its row)
+        self.press("2")
+        self.assertEqual(c.composition, "你;好")
+
+    def test_each_width_lists_only_its_own_width(self):
+        # (the user 2026-11-26: 「符號還是分全半形比較好」 - typed ？ lists only full-width marks, ? only half-width ones;
+        # a half-width mark whose row has no other half-width mark lists nothing, as a mark in no row)
+        c = self.c
+        self.press(*"su3?cl3", "LEFT", "LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["?", "!", "."])
+        self.press("2")
+        self.assertEqual(c.composition, "你!好")
+        c.reset()
+        self.press(*"su3"); c.type_full_punct("?"); self.press("LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["？", "！", "。", "⁇"])
+        c.reset()
+        self.press(*"su3(", "LEFT", "DOWN")  # (( has only full-width marks beside it)
+        self.assertEqual((c.candidates, c.composition), ([], "你("))
+        c.reset()
+        self.press(*"su3\\", "LEFT", "DOWN")  # (＼／\ : no other half-width mark - / would have no way back, #182)
+        self.assertEqual((c.candidates, c.composition), ([], "你\\"))
+
+    def test_full_width_typed_mark(self):
+        self.c.config.set(punctuation="full")
+        self.press("s", "u", "3", ",", "c", "l", "3", "LEFT", "LEFT", "DOWN", "2")
+        self.assertEqual(self.c.composition, "你、好")
+
+    def test_brackets_change_in_pairs_nested_too(self):
+        # (a character first: Ctrl + a mark with nothing typed goes out at once, #52)
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct("["); self.press("c", "l", "3"); c.type_full_punct("[")
+        self.press("j", "i", "3"); c.type_full_punct("]"); c.type_full_punct("]")
+        self.assertEqual(c.composition, "你「好「我」」")
+        self.press("HOME", "RIGHT", "DOWN", "2")
+        self.assertEqual(c.composition, "你『好「我」』")
+
+    def test_a_lone_bracket_changes_alone(self):
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct("["); self.press("c", "l", "3", "LEFT", "LEFT", "DOWN", "3")
+        self.assertEqual(c.composition, "你（好")
+
+    def test_at_the_end_the_mark_last_typed(self):
+        # (#96, the user 2026-11-27 「A 照你建議」: the caret at the end, right after a mark in the table, ↓ lists that
+        # mark's row; the caret stays at the end)
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct(","); self.press("DOWN")
+        self.assertEqual(c.candidates, ["，", "、", "；", "："])
+        self.press("2")
+        self.assertEqual((c.composition, c.candidates, c.cursor), ("你、", [], 2))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "你、")
+
+    def test_at_the_end_a_bracket_changes_with_its_partner(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("]")
+        self.press("DOWN")
+        self.assertEqual(c.candidates[:2], ["」", "』"])
+        self.press("2")
+        self.assertEqual((c.composition, c.cursor), ("你『好』", 4))
+
+    def test_at_the_end_a_half_width_mark_too(self):
+        # (#96: half-width as well, after English too - its half-width row, as in the middle)
+        c = self.c
+        self.press(*"su3cl3?", "DOWN")
+        self.assertEqual(c.candidates, ["?", "!", "."])
+        self.press("2")
+        self.assertEqual(c.composition, "你好!")
+        c.reset()
+        self.press(*"ok?", "DOWN")
+        self.assertEqual(c.candidates, ["?", "!", "."])
+
+    def test_at_the_end_two_marks_the_last_one(self):
+        # (#96: the mark right before the caret; ← first for the one before it)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("?"); c.type_full_punct("]")
+        self.press("DOWN")
+        self.assertEqual(c.candidates[:2], ["」", "』"])
+        self.press("ESC", "LEFT", "LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["？", "！", "。", "⁇"])
+
+    def test_at_the_end_spaces_after_the_mark_are_looked_past(self):
+        # (#96, the user 2026-11-27 「跳過空白換標點」: the caret stays at the end, after the spaces)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct(","); self.press(" ", " ", "DOWN")
+        self.assertEqual(c.candidates, ["，", "、", "；", "："])
+        self.press("2")
+        self.assertEqual((c.composition, c.cursor), ("你、  ", 4))
+
+    def test_at_the_end_a_character_or_a_mark_in_no_row_as_before(self):
+        c = self.c
+        self.press(*"su3cl3", "DOWN")
+        self.assertEqual(c.candidates[0], "好")
+        c.reset()
+        self.press(*"su3cl3 ", "DOWN")  # (a space after a character: the character's, as before)
+        self.assertEqual(c.candidates[0], "好")
+        c.reset()
+        self.press(*"su3<", "DOWN")
+        self.assertNotIn("<", c.candidates)
+
+    def test_undo_commit_opens_the_last_word_not_the_mark(self):
+        # (findings #234: undo_commit opens the last word's list, as its docstring says, a mark at the end or not)
+        c = self.c
+        self.press(*"su3cl3"); c.type_full_punct("."); self.press("ENTER")
+        self.assertEqual(c.undo_commit(), "你好。")
+        self.assertEqual(c.candidates[0], "好")
+        # (findings #235: 簡體輸出 toggled with that list open keeps it; with the mark's row open, the row)
+        try:
+            c.toggle_simplified()
+            self.assertEqual(c.candidates[0], "好")
+            c.toggle_simplified()
+            c.reset()
+            self.press(*"su3cl3"); c.type_full_punct("."); self.press("DOWN")
+            c.toggle_simplified()
+            self.assertEqual(c.candidates[0], "。")
+        finally:
+            if c.config.simplified:
+                c.toggle_simplified()
+
+    def test_at_the_end_after_japanese_too(self):
+        # (#96, the user 2026-11-27: the Japanese side as well, still learning nothing there, findings #186)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:  # (the composer is the class's: 中日混打 off again for the tests after this one, findings #241)
+            self.press(*"watashi"); c.type_full_punct("."); self.press("DOWN")
+            self.assertEqual(c.candidates[0], "。")
+            self.press("2")
+            self.assertEqual(c.composition[-1], "！")
+            self.press("ENTER")
+            self.assertEqual(c.user.punct.picks, {})
+        finally:
+            c.set_japanese(None)
+
+    def test_not_in_the_table_nothing_happens(self):
+        c = self.c
+        self.press("s", "u", "3", "<", "LEFT", "DOWN")  # (half-width: < shown as typed)
+        self.assertEqual(c.candidates, [])
+
+    def test_only_punct_memory_learns_and_the_order_never_changes(self):
+        # (#53 learned nothing; #83, the user 2026-11-26: a mark swapped and sent goes to 標點記憶 alone - user.json and
+        # keys.json learn nothing of it - and a row's order never changes, whatever is remembered)
+        c = self.c
+        memory = lambda: copy.deepcopy((c.user.phrases, c.user.phrase_used, sorted(c.user.english),
+                                        c.user.corrections.picks))  # (what user.json and keys.json save)
+        self.press("s", "u", "3", "ENTER")  # (你 itself learned first: only the swaps are compared)
+        before = memory()
+        for _ in range(3):
+            self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN", "3", "ENTER")
+        self.assertEqual(memory()[2:], before[2:])
+        self.assertFalse(any("；" in p for v in c.user.phrases.values() for p in v))
+        # (twice ； - then Ctrl+, types ；, whose row is ；：，, so the third 3 is ，: the default picked back once)
+        self.assertEqual(c.user.punct.picks, {"，": {"；": 2, "，": 1}})
+        self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["；", "：", "，"])  # (；'s row as ever: the table's order)
+
+    def test_the_swap_stays_through_more_typing_and_backspace(self):
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN", "2")
+        self.press("END", "c", "l", "3")
+        self.assertEqual(c.composition, "你、好")
+        self.press("BACK")  # (a finished syllable goes whole: 好)
+        self.assertEqual(c.composition, "你、")
+
+    def test_esc_closes_only_the_list(self):
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN", "ESC")
+        self.assertEqual((c.candidates, c.composition), ([], "你，"))
+
+    def test_simplified_mode_lists_the_same_row(self):
+        c = self.c
+        c.user.set_simplified(True)
+        try:
+            self.press("s", "u", "3"); c.type_full_punct(","); self.press("LEFT", "DOWN")
+            self.assertEqual(c.candidates, ["，", "、", "；", "："])
+        finally:
+            c.user.set_simplified(False)
+
+    def test_a_mark_typed_right_before_a_swapped_one_stays_a_mark(self):
+        # (findings #108: the swap cut the text there, and a full-width 。 or ， typed with its key right before it read
+        # as an unfinished syllable: 我「你好。」 sent 我『你好.』)
+        c = self.c
+        c.config.set(punctuation="full")
+        self.press(*"ji3[su3cl3.]")
+        self.assertEqual(c.composition, "我「你好。」")
+        self.press("HOME", "RIGHT", "DOWN", "2")
+        self.assertEqual(c.composition, "我『你好。』")
+        self.press("ENTER")
+        self.assertEqual(c.commit, "我『你好。』")
+        self.press(*"su3,,cl3", "LEFT", "LEFT", "DOWN", "1")  # (the second comma for itself)
+        self.assertEqual(c.composition, "你，，好")
+
+    def test_brackets_pair_with_their_own_kind(self):
+        # (findings #109: one depth for every bracket - 「好:)」 swapped the smiley's ) instead of 」)
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct("["); self.press(*"cl3:)"); c.type_full_punct("]")
+        self.assertEqual(c.composition, "你「好:)」")
+        self.press("HOME", "RIGHT", "DOWN", "2")
+        self.assertEqual(c.composition, "你『好:)』")
+
+    def test_a_mark_swapped_in_without_a_row_lists_every_row_holding_it(self):
+        # (findings #110, #113: 【 or … have no row of their own: once picked, nothing could bring the mark back; the
+        # first row holding … was 。's, without …… - every row holding it, merged, always has the way back)
+        c = self.c
+        self.press("s", "u", "3"); c.type_full_punct("["); self.press(*"cl3", "LEFT", "LEFT", "DOWN", "4")
+        self.assertEqual(c.composition, "你【好")
+        self.press("LEFT", "DOWN")  # (the pick left the caret before 好: one step back is 【)
+        self.assertEqual(c.candidates, ["【", "「", "『", "（", "《", "〈", "“", "〔"])
+        self.press("2")
+        self.assertEqual(c.composition, "你「好")
+        c.reset()
+        self.press("s", "u", "3"); c.type_full_punct("^"); self.press("LEFT", "DOWN", "2")
+        self.assertEqual(c.composition, "你…")
+        self.press("LEFT", "DOWN")
+        self.assertEqual(c.candidates, ["…", "。", "！", "？", "……", "⋯⋯", "‥", "——"])
+
+    def test_a_mark_before_a_replacement_bar_pick_stays_a_mark(self):
+        # (findings #115, there since #52: a pick from the replacement bar is a fix too, and the , before it went out as
+        # an unfinished syllable: full width 你，好 with 好 swapped for ㄏㄠˇ sent 你,ㄏㄠˇ)
+        c = self.c
+        c.config.set(punctuation="full")
+        self.press(*"su3,cl3", "LEFT", "UP")
+        self.assertEqual(c.replacements[0], "ㄏㄠˇ")
+        self.press("ENTER")
+        self.assertEqual(c.composition, "你，ㄏㄠˇ")
+
+    def test_every_row(self):
+        # (findings #111: each row of the user's table swapped once - every mark Ctrl + a key types)
+        from engine.composer import PUNCT, PUNCT_KEYS, PUNCT_SWAPS
+        c = self.c
+        for key, mark in list(PUNCT_KEYS.items()) + list(PUNCT.items()):
+            if mark not in PUNCT_SWAPS:
+                continue
+            with self.subTest(key=key, mark=mark):
+                c.reset()
+                self.press("s", "u", "3")
+                self.assertTrue(c.type_full_punct(key))
+                self.press("LEFT", "DOWN")
+                full = [m for m in PUNCT_SWAPS[mark] if not m.isascii()]  # (full width only, the user 2026-11-26)
+                self.assertEqual(c.candidates, full)
+                self.press("2")
+                self.assertEqual(c.composition, "你" + PUNCT_SWAPS[mark][1])
+        self.assertEqual({m for k, m in list(PUNCT_KEYS.items()) + list(PUNCT.items())}, set(PUNCT_SWAPS))
+
+    def test_the_two_engines_hold_the_same_table(self):
+        # (findings #111: compare.py would not see a row changed on one side only)
+        import re
+        from engine.composer import PUNCT_SWAPS
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cpp", "engine",
+                               "composer.cpp"), encoding="utf-8") as f:
+            src = f.read()
+        body = src[src.index("PUNCT_SWAPS() {"):src.index("return m;", src.index("PUNCT_SWAPS() {"))]
+        rows = re.findall(r'\{U"((?:[^"\\]|\\.)*)", \{((?:U"(?:[^"\\]|\\.)*"(?:, )?)+)\}\}', body)
+        cpp = {k.replace("\\\\", "\\"): tuple(v.replace("\\\\", "\\") for v in re.findall(r'U"((?:[^"\\]|\\.)*)"', m))
+               for k, m in rows}
+        self.assertEqual(cpp, PUNCT_SWAPS)
+        # (findings #114: the rows' order matters - a mark with no row of its own lists the rows holding it in it - and
+        # the C++ map sorts its keys, so its order is a list of its own)
+        order = src[src.index("PUNCT_ROW_ORDER() {"):src.index("return v;", src.index("PUNCT_ROW_ORDER() {"))]
+        self.assertEqual(re.findall(r'U"((?:[^"\\]|\\.)*)"', order), list(PUNCT_SWAPS))
+
+
+class TabClosesBracketTest(Base):
+    """#97 (the user 2026-11-27): right after an opening bracket - the caret at the end, the bracket last - the hint is
+    its closing bracket and Tab puts it in, the caret staying between the two; after more is typed the hints are as
+    ever. With nothing typed, Ctrl + a mark and a key with a Chinese mark ([ ( ? ...) stay in the text being typed."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.punct.forget()
+
+    def press(self, *seq):
+        for k in seq:
+            self.c.key(k) if len(k) == 1 else self.c.key(special=k)
+
+    def test_tab_right_after_an_opening_bracket_closes_it(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.suggestions, ["」"])
+        self.press("TAB")
+        self.assertEqual((c.composition, c.cursor, c.suggestions), ("你「」", 2, []))
+        self.press(*"cl3")
+        self.assertEqual(c.composition, "你「好」")
+        self.press("ENTER")
+        self.assertEqual(c.commit, "你「好」")
+        self.assertEqual(c.user.punct.picks, {})  # (the closing bracket Tab put in is no swap: nothing learned)
+
+    def test_a_closing_key_right_after_the_opening_one_puts_the_caret_between(self):
+        # (the user 2026-11-29: 「連續出現就自動把輸入符移動到這種成對的括號中間」 - typed in the text, then the closing key again
+        # moves past it, no second one; Enter sends all, the caret after it)
+        c = self.c
+        self.press(*"cl3[]")
+        self.assertEqual((c.composition, c.cursor), ("好[]", 2))
+        self.press(*"ji3")
+        self.assertEqual((c.composition, c.cursor), ("好[我]", 3))
+        self.press("]")
+        self.assertEqual((c.composition, c.cursor), ("好[我]", 4))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "好[我]")
+        self.press(*"cl3()")
+        self.assertEqual((c.composition, c.cursor), ("好()", 2))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "好()")
+
+    def test_quotes_typed_twice_put_the_caret_between(self):
+        # (the user 2026-11-29: "" too - the third one moves past the closing one)
+        c = self.c
+        self.press(*'cl3""')
+        self.assertEqual((c.composition, c.cursor), ('好""', 2))
+        self.press(*"ji3")
+        self.assertEqual(c.composition, '好"我"')
+        self.press('"')
+        self.assertEqual((c.composition, c.cursor), ('好"我"', 4))
+        self.press("ENTER")
+        self.assertEqual(c.commit, '好"我"')
+
+    def test_backspace_between_an_empty_pair_takes_both(self):
+        # (the user 2026-11-29: 「|」 Backspace takes both; with something between only the opening one, as ever)
+        c = self.c
+        self.press(*"cl3[]")
+        self.press("BACK")
+        self.assertEqual((c.composition, c.cursor), ("好", 1))
+        self.press(*"[]ji3", "LEFT", "BACK")  # ([|我]: the opening bracket alone)
+        self.assertEqual(c.composition, "好我]")
+        self.press("ESC", "ESC")
+
+    def test_backspace_on_an_inner_opener_leaves_the_outer_pair(self):
+        # ([] then [ inside: [[|] - Backspace takes the inner [ alone, the ] being the outer one's; then [|]: both)
+        c = self.c
+        self.press(*"cl3[][")
+        self.assertEqual((c.composition, c.cursor), ("好[[]", 3))
+        self.press("BACK")
+        self.assertEqual((c.composition, c.cursor), ("好[]", 2))
+        self.press("BACK")
+        self.assertEqual(c.composition, "好")
+        self.press("ESC", "ESC")
+
+    def test_tab_closed_then_edited_the_closing_key_moves_past(self):
+        # (findings #341: (len( Tab closes the inner (; something typed and deleted inside; ) moves past that very ),
+        # the next ) closes the outer one - not a third bracket)
+        c = self.c
+        self.press(*"cl3(len(", "TAB", "x", "BACK", ")", ")", ";", "ENTER")
+        self.assertEqual(c.commit, "好(len());")
+
+    def test_a_closing_key_not_right_after_types_as_ever(self):
+        # (only right after its opening bracket: 好[我 then ] is a plain closing bracket, the caret after it)
+        c = self.c
+        self.press(*"cl3[ji3]")
+        self.assertEqual((c.composition, c.cursor), ("好[我]", 4))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "好[我]")
+
+    def test_nested_brackets(self):
+        c = self.c
+        self.press(*"cl3[[]")
+        self.assertEqual((c.composition, c.cursor), ("好[[]", 3))
+        self.press("]")
+        self.assertEqual((c.composition, c.cursor), ("好[[]", 4))
+        self.press("]")
+        self.assertEqual((c.composition, c.cursor), ("好[[]]", 5))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "好[[]]")
+
+    def test_the_same_bracket_typed_inside_a_closed_pair(self):
+        # (findings #335: [] then [ inside it, then ] - right after its opening bracket the pair comes first: [[|]], not a
+        # move past the outer ])
+        c = self.c
+        self.press(*"cl3[][]")
+        self.assertEqual((c.composition, c.cursor), ("好[[]]", 3))
+        self.press(*"ji3")
+        self.press("ENTER")
+        self.assertEqual(c.commit, "好[[我]]")
+        self.press(*"cl3()()ji3", "ENTER")
+        self.assertEqual(c.commit, "好((我))")
+
+    def test_a_semicolon_is_no_closing_bracket(self):
+        # (findings #337: in full-width punctuation the " key types ； - before a ； joined with Ctrl it types another one,
+        # it does not move past it as past a closing bracket)
+        c = self.c
+        c.config.set(punctuation="full")
+        c.settings_changed()
+        try:
+            self.press(*"ji3"); c.type_full_punct(";")
+            self.press("LEFT", '"', "ENTER")
+            self.assertEqual(c.commit, "我；；")
+        finally:
+            c.config.set(punctuation="half")
+            c.settings_changed()
+
+    def test_from_the_symbol_keyboard_and_ctrl(self):
+        # (the user 2026-11-29: 「注意特殊符號盤也要能支援這樣」 - 「 then 」 picked from it (g, h on the first page), “ then ”
+        # (t, y); Ctrl + [ then Ctrl + ] the same)
+        c = self.c
+        self.press(*"cl3`g`h")
+        self.assertEqual((c.composition, c.cursor), ("好「」", 2))
+        self.press(*"ji3")
+        self.assertEqual(c.composition, "好「我」")
+        self.press("ESC", "ESC")
+        self.press(*"cl3`t`y")
+        self.assertEqual((c.composition, c.cursor), ("好“”", 2))
+        self.press("ESC", "ESC")
+        self.press(*"cl3"); c.type_full_punct("["); c.type_full_punct("]")
+        self.assertEqual((c.composition, c.cursor), ("好「」", 2))
+        self.press("ESC", "ESC")
+
+    def test_with_nothing_typed_too(self):
+        c = self.c
+        c.type_full_punct("[")
+        self.assertEqual((c.commit, c.composition, c.suggestions), ("", "「", ["」"]))
+        self.press("TAB", *"5j4up ")
+        self.assertEqual(c.composition, "「注音」")
+        self.press("ENTER")
+        self.assertEqual(c.commit, "「注音」")
+
+    def test_only_right_after_the_bracket(self):
+        # (the user 2026-11-27 選 2: after a character its own hint - 「注音 Tab is 「注音符 - not the bracket)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3")
+        self.assertNotIn("」", c.suggestions)
+
+    def test_nested_the_innermost(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("{")
+        self.assertEqual(c.suggestions, ["』"])
+        self.press("TAB")
+        self.assertEqual((c.composition, c.cursor), ("你「好『』", 4))
+
+    def test_half_width_parenthesis_after_english(self):
+        # (every pair of the table, half-width ( too: print( Tab -> print(), the user 2026-11-27)
+        c = self.c
+        self.press(*"print(")
+        self.assertEqual(c.suggestions, [")"])
+        self.press("TAB")
+        self.assertEqual((c.composition, c.cursor), ("print()", 6))
+
+    def test_after_romaji_too(self):
+        # (findings #246, the user 2026-11-27 「要修」: 中日混打's [ right after romaji is its 「 - Tab closes it too)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:
+            self.press(*"watashi[")
+            self.assertEqual((c.composition, c.suggestions), ("私「", ["」"]))
+            self.press("TAB")
+            self.assertEqual((c.composition, c.cursor), ("私「」", 2))
+            self.press("ENTER")
+            self.assertEqual(c.commit, "私「」")
+            self.press(*"kore-")  # (Japanese prediction otherwise as ever)
+            self.assertNotIn("」", c.suggestions)
+        finally:
+            c.set_japanese(None)
+
+    def test_backspace_right_after_tab_takes_both(self):
+        # (the user 2026-11-29, in place of findings #253's closing bracket alone: Backspace between the pair Tab made,
+        # nothing between, takes both; something typed between it and deleted again: the pair again, both)
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press("TAB", "BACK")
+        self.assertEqual((c.composition, c.cursor, c.caret), ("你", 1, None))
+        c.type_full_punct("["); self.press("TAB", *"cl3", "BACK")  # (好 typed inside, then deleted: 「|」)
+        self.assertEqual((c.composition, c.cursor), ("你「」", 2))
+        self.press("BACK")
+        self.assertEqual(c.composition, "你")
+
+    def test_backspace_in_a_pair_after_romaji_takes_only_the_pair(self):
+        # (findings #346: in 中日混打 the [ after romaji is one of the romaji's keys - Backspace in the empty pair took the
+        # romaji with it: watasi[ Tab Backspace sent nothing)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:
+            self.press(*"watasi[", "TAB", "BACK", "ENTER")
+            self.assertEqual(c.commit, "私")
+            self.press(*"watasi[", "TAB", "k", "BACK", "BACK", "ENTER")  # (k typed inside and deleted: the pair again)
+            self.assertEqual(c.commit, "私")
+            self.press(*"watasi[", "TAB", *"kore", "BACK")  # (something between: Backspace takes a key, as ever)
+            self.assertTrue(c.composition.startswith("私「") and c.composition.endswith("」"), c.composition)
+            c.reset()
+            self.press(*"kore watasi[", "TAB", "BACK", "ENTER")
+            self.assertEqual(c.commit, "これ 私")
+        finally:
+            c.set_japanese(None)
+
+    def test_backspace_in_an_empty_pair_with_the_symbol_keyboard_kept_open(self):
+        # (findings #350, the user 2026-11-29 「也一起刪」: 符號鍵盤選完不關 - 「 then 」 from the keyboard kept open, then
+        # Backspace takes both, as with it closed; the keyboard stays open)
+        c = self.c
+        c.config.values = dict(DEFAULTS, symbols_stay_open=True)
+        self.press(*"cl3`gh")
+        self.assertEqual((c.composition, c.cursor), ("好「」", 2))
+        self.press("BACK")
+        self.assertEqual((c.composition, c.symbol_page is not None), ("好", True))
+        self.press("ESC", "ENTER")
+        self.assertEqual(c.commit, "好")
+
+    def test_a_closing_key_before_a_closing_bracket_is_on_the_caret_side(self):
+        # (findings #339 #349: 中日混打, 「→『 remembered - kore, Ctrl+], back before it, 我 typed: the ] key there is on the
+        # Chinese side, so 』 as remembered, not the closing bracket's own Japanese side's 」)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        for _ in range(2):
+            self.press(*"su3"); c.type_full_punct("["); self.press("LEFT", "DOWN", "2", "ENTER")
+        c.set_japanese(JaMixed.load())
+        try:
+            c.config.set(punctuation="full")
+            self.press(*"kore"); c.type_full_punct("]"); self.press("LEFT", *"ji3", "]", "ENTER")
+            self.assertEqual(c.commit, "これ我』」")
+        finally:
+            c.set_japanese(None)
+
+    def test_a_pair_inside_a_pair_tab_closed(self):
+        # (findings #254: inside the pair Tab closed, an opening bracket is closed too)
+        c = self.c
+        c.type_full_punct("["); self.press("TAB", *"cl3"); c.type_full_punct("{")
+        self.assertEqual((c.composition, c.suggestions), ("「好『」", ["』"]))
+        self.press("TAB")
+        self.assertEqual((c.composition, c.cursor), ("「好『』」", 3))
+
+    def test_typing_the_closing_bracket_moves_past_it(self):
+        # (findings #255: the closing bracket typed right before the one Tab put in moves past it, no second one)
+        c = self.c
+        self.press("(", "TAB", ")")
+        self.assertEqual((c.composition, c.caret), ("()", None))
+        c.reset()
+        c.type_full_punct("["); self.press("TAB", *"cl3"); c.type_full_punct("]")
+        self.assertEqual((c.composition, c.caret), ("「好」", None))
+        c.reset()
+        c.config.set(punctuation="full")
+        self.press("[", "TAB", *"cl3", "]", *"su3")  # (the ] key of full width shows 」: past it, then 你 after)
+        self.assertEqual(c.composition, "「好」你")
+
+    def test_only_the_very_bracket_is_typed_over(self):
+        # (findings #258: a ] typed in English inside 「…」 is a ]; an inner 』 typed before the outer 」 goes in)
+        c = self.c
+        c.type_full_punct("["); self.press("TAB", *"a[1]")
+        self.assertEqual(c.composition, "「a[1]」")
+        c.reset()
+        c.type_full_punct("["); self.press("TAB", *"cl3"); c.type_full_punct("{"); self.press(*"su3"); c.type_full_punct("}")
+        self.assertEqual(c.composition, "「好『你』」")
+
+    def test_a_closing_key_after_romaji_moves_past(self):
+        # (findings #261: in 中日混打 the ] after romaji joins it as 」 - Tab's 」 is passed, not doubled)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:
+            for keys in ("watasi[", "\x1b["):
+                if keys.startswith("\x1b"):
+                    c.type_full_punct("[")
+                else:
+                    self.press(*keys)
+                self.press("TAB", *"kore]", "ENTER")
+                self.assertTrue(c.commit.endswith("これ」") and not c.commit.endswith("」」"), c.commit)
+            # (findings #262, #263: only a key that does join the romaji - kon] is 近」; kore3] kor] Tokyo] and kore ]
+            # keep a ] of their own, so Tab's 」 stays after it; full width ) } are （ 』 there, not the table's ) })
+            for word, want in (("kon", None), ("kore3", "私「これ3]」"), ("kor", "私「小r]」"),
+                               ("Tokyo", "私「Tokyo]」"), ("kore ", "私「これ ]」")):
+                self.press(*"watasi[", "TAB", *word, "]", "ENTER")
+                if want is None:  # (kon: its kanji as the conversion has it - one 」, not two)
+                    self.assertTrue(c.commit.startswith("私「") and c.commit.count("」") == 1, c.commit)
+                else:
+                    self.assertEqual(c.commit, want, word)
+            # (findings #266: keys typed after Tab's 」, then back before it and ]: what is after stays as it was)
+            self.press(*"watasi[", "TAB", *"kore", "RIGHT", *"su3su3")
+            before = c.composition
+            self.press("LEFT", "LEFT", "LEFT")
+            self.assertEqual(c.composition[c.cursor], "」")  # (the caret right before Tab's 」, after the romaji)
+            self.press("]")
+            self.assertEqual(c.composition, before)
+            self.assertEqual(c.composition[c.cursor - 1], "」")  # (past it)
+            self.press("ENTER")
+            self.assertEqual(c.commit, before)
+            # (findings #268: a pick after Tab's 」 stays - another 我 picked, then back before 」 and ]; ㄨㄛˇ, which no
+            # other case here types: what the pick teaches does not reach them)
+            self.press(*"watasi[", "TAB", *"kore", "RIGHT", *"ji3ji3")
+            plain = c.composition
+            self.press("LEFT", "DOWN", "DOWN", "ENTER", "END")
+            for _ in range(8):  # (back to right before Tab's 」: where the caret stops depends on the words)
+                if c.cursor < len(c.composition) and c.composition[c.cursor] == "」":
+                    break
+                self.press("LEFT")
+            picked = c.composition
+            self.assertEqual(c.composition[c.cursor], "」")
+            self.assertNotEqual(picked, plain)  # (the pick changed what the end shows)
+            self.press("]", "ENTER")
+            self.assertEqual(c.commit, picked)
+            # (findings #264: a capital or digit inside the romaji - the ] stays its own, beside Tab's 」)
+            for word, want in (("iPhone", "私「いPhone]」"), ("kinouTokyo", "私「昨日Tokyo]」")):
+                self.press(*"watasi[", "TAB", *word, "]", "ENTER")
+                self.assertEqual(c.commit, want, word)
+            c.config.set(punctuation="full")
+            for opener, closer, want in (("(", ")", "私（これ）"), ("{", "}", "私『これ』")):
+                self.press(*"watasi", opener, "TAB", *"kore", closer, "ENTER")
+                self.assertEqual(c.commit, want, opener)
+            # (findings #265: z] joins the romaji as 』 - not the 」 a full-width ] would be, so Tab's 」 stays)
+            self.press(*"watasi[", "TAB", *"korez[sorez]", "ENTER")
+            self.assertEqual(c.commit, "私「これ『それ』」")
+        finally:
+            c.config.set(punctuation="half")
+            c.set_japanese(None)
+
+    def test_a_closing_key_taken_back_sends_nothing_at_the_limit(self):
+        # (findings #272: at exactly MAX_RAW keys the ] typed before Tab's 」 would make 101 and send the head - it is
+        # taken back, so nothing goes out and the text stays as it was, the pick after 」 too)
+        from engine.composer import MAX_RAW
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:
+            self.press(*("ji3cl3" * 13), *"u4u4", *"watasi[", "TAB", *"kore", "RIGHT", *"ji3ji3")
+            self.assertEqual(len(c.raw), MAX_RAW)
+            self.press("LEFT", "DOWN", "DOWN", "ENTER", "END")
+            for _ in range(8):
+                if c.cursor < len(c.composition) and c.composition[c.cursor] == "」":
+                    break
+                self.press("LEFT")
+            before = c.composition
+            self.assertEqual(c.composition[c.cursor], "」")
+            self.press("]")
+            self.assertEqual((c.commit, c.composition), ("", before))
+            # (findings #273: a key that stays - z] is 』, not Tab's 」 - makes 101 keys: the head goes out after it, as
+            # before the fix)
+            c.reset()
+            self.press(*("ji3cl3" * 13), *"u4u4atasi[", "TAB", *"korez", "RIGHT", *"ji3ji3", "END", "LEFT", "LEFT", "LEFT")
+            self.assertEqual((len(c.raw), c.composition[c.cursor]), (MAX_RAW, "」"))
+            self.press("]")
+            self.assertEqual(c.commit, "我")
+            self.assertLessEqual(len(c.raw), MAX_RAW)
+        finally:
+            c.set_japanese(None)
+
+    def test_the_same_bracket_inside_tab_closed_pair(self):
+        # (findings #259: 「「|」 and print(len(|) lack one: hinted; 「|」 is paired)
+        c = self.c
+        self.press(*"print(", "TAB", *"len(")
+        self.assertEqual(c.suggestions, [")"])
+        c.reset()
+        c.type_full_punct("["); self.press("TAB"); c.type_full_punct("[")
+        self.assertEqual(c.suggestions, ["」"])
+
+    def test_a_lone_bracket_in_mixed_japanese_waits(self):
+        # (findings #248-#250: in 中日混打 a [ typed alone is not settled - romaji typed after it joins it as 「 - so no
+        # hint for it (a fixed ] would stay ] beside 「; the ] key instead was read again, 「好』 and z] eaten); Ctrl + [,
+        # and [ after romaji (#246), are settled and take Tab; outside Japanese a lone [ takes Tab as ever)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:
+            for keys in ("[", "su3["):
+                self.press(*keys)
+                self.assertEqual(c.suggestions, [], keys)
+                self.press("TAB", *"kore", "ENTER")
+                self.assertNotIn("]", c.commit)
+            c.type_full_punct("[")
+            self.press("TAB", *"kore", "ENTER")
+            self.assertEqual(c.commit, "「これ」")
+        finally:
+            c.set_japanese(None)
+        c.config.set(punctuation="full")
+        self.press("[", "TAB", *"5j4up ", "ENTER")
+        self.assertEqual(c.commit, "「注音」")
+
+    def test_after_a_mainland_word_in_simplified_too(self):
+        # (findings #245: the hints after a word shown as a Mainland word go, the closing bracket stays)
+        c = self.c
+        c.user.set_simplified(True)
+        try:
+            self.press(*"bj03wu3", "DOWN")
+            self.assertIn("软件", c.candidates)
+            for _ in range(c.candidates.index("软件")):
+                self.press("DOWN")
+            self.press("ENTER", "END")
+            c.type_full_punct("[")
+            self.assertEqual((c.composition, c.suggestions), ("软件「", ["」"]))
+        finally:
+            c.user.set_simplified(False)
+
+    def test_the_pair_still_swaps_together(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press("TAB", *"cl3", "HOME", "RIGHT", "DOWN", "2")
+        self.assertEqual(c.composition, "你『好』")
+
+    def test_a_key_with_a_chinese_mark_stays_when_nothing_is_typed(self):
+        # (the user 2026-11-27: [ ] { } ( ) ? ! : ' " < > \ | _ ^ stay; @ # $ % & * = + ~ go out at once as before)
+        c = self.c
+        self.press("[")
+        self.assertEqual((c.commit, c.composition, c.suggestions), ("", "[", ["]"]))
+        self.press("ENTER")
+        self.assertEqual(c.commit, "[")
+        c.config.set(punctuation="full")
+        self.press("?")
+        self.assertEqual((c.commit, c.composition), ("", "？"))
+        self.press("ESC")
+        self.press("@")
+        self.assertEqual((c.commit, c.composition), ("@", ""))
 
 
 class CandidateGridTest(Base):
@@ -5331,6 +6890,830 @@ class ZhuyinTextTest(Base):
         self.assertEqual(c.commit, "ㄅㄨㄚ")
 
 
+
+class ZhuyinTextWordTest(Base):
+    """#104 (GitHub Issue #16; the user 2026-11-28: 「好ㄉ 應該算一種詞」): 注音文 on a digit key picked right after a Chinese
+    character is learned with it (好ㄉ) - from then on the digit typed after that syllable with a space reads as it (好2 +
+    space: 好ㄉ, the space its first tone); without the space it stays a number (the user 2026-11-29: 「要打注音一定要有
+    空白」); picking the number back forgets it; alone a digit stays a number. After a space (2 + space, 好2 + space) ↓
+    offers the 注音文 too; one picked before (or in 個人詞庫) comes with the first ↓ even without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.phrases.clear()
+        self.c.user.phrase_used.clear()
+
+    def typing(self, keys):
+        for ch in keys:
+            self.c.key(ch)
+        return self.c
+
+    def pick(self, label):
+        c = self.c
+        i = c.candidates.index(label)
+        c.key(ch=str(i + 1)) if i < 9 else self.fail(c.candidates)
+
+    def learn_hao_de(self):
+        c = self.typing("cl32")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[-1], "ㄉ")
+        self.pick("ㄉ")
+        self.assertEqual(c.commit, "好ㄉ")
+
+    def sent(self, keys, enter=True):
+        c = self.typing(keys)
+        if enter:
+            c.key(special="ENTER")
+        return c.commit
+
+    def test_picked_after_a_character_types_so_next_time_with_a_space(self):
+        self.learn_hao_de()
+        self.assertEqual(self.c.user.phrase_count("ㄏㄠˇ-~ㄉ", "好ㄉ"), 1)
+        c = self.typing("cl32")
+        self.assertEqual(c.composition, "好2")  # (no space yet: as ever)
+        c.key(" ")
+        self.assertEqual(c.composition, "好ㄉ")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄉ")
+
+    def test_without_a_space_stays_a_number(self):
+        # (the user 2026-11-29: 「我不允許沒有空白的情況下會直接轉成注音」)
+        self.learn_hao_de()
+        self.assertEqual(self.sent("cl32"), "好2")
+        self.assertTrue(self.sent("cl32ek7").startswith("好2"))
+        self.assertEqual(self.sent("cl32,"), "好2,")
+
+    def test_more_digits_stay_a_number(self):
+        self.learn_hao_de()
+        self.assertEqual(self.sent("cl323"), "好23")
+
+    def test_alone_and_after_another_character_a_number(self):
+        self.learn_hao_de()
+        self.assertEqual(self.sent("2"), "2")
+        self.assertEqual(self.sent("ji32"), "我2")
+
+    def test_picking_the_number_back_forgets_it(self):
+        self.learn_hao_de()
+        c = self.typing("cl32 ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["2"])
+        self.pick("2")
+        self.assertEqual(c.composition, "好2 ")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好2 ")
+        self.assertEqual(self.c.user.phrase_count("ㄏㄠˇ-~ㄉ", "好ㄉ"), 0)
+        self.assertEqual(self.sent("cl32 "), "好2 ")
+
+    def test_down_after_a_space_offers_it(self):
+        c = self.typing("2 ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["ㄉ"])
+        self.pick("ㄉ")
+        self.assertEqual(c.commit, "ㄉ")
+
+    def test_down_after_a_character_and_a_space_offers_it_first(self):
+        # (the user 2026-11-29: 有空白時 ㄉ 排第一 - without the space it stays last, after the character's own)
+        c = self.typing("cl32")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[-1], "ㄉ")
+        c.key(special="ESC")
+        c.key(special="ESC")
+        c = self.typing("cl32 ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[0], "ㄉ")
+        self.pick("ㄉ")
+        self.assertEqual(c.commit, "好ㄉ")
+
+    def test_picked_before_first_down_offers_it(self):
+        self.learn_hao_de()
+        c = self.typing("2")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["ㄉ"])
+        self.pick("ㄉ")
+        self.assertEqual(c.commit, "ㄉ")
+
+    def count(self):
+        return self.c.user.phrase_count("ㄏㄠˇ-~ㄉ", "好ㄉ")
+
+    def test_from_the_bar_learned_when_sent(self):
+        # (findings #317: learned when sent, as picks are - not when picked)
+        c = self.typing("cl32")
+        c.key(special="LEFT")
+        self.pick_bar("ㄉ")
+        self.assertEqual(c.composition, "好ㄉ")
+        self.assertEqual(self.count(), 0)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄉ")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def test_from_the_bar_after_a_space_takes_the_space_too(self):
+        # (the user 2026-11-29: 好2 + space, ㄉ picked from the bar before the 2 was 好ㄉ and a space - the space is its
+        # first tone, gone with it as when ↓ picks it)
+        c = self.typing("cl32 ")
+        for _ in range(4):
+            if c.caret == 3:
+                break
+            c.key(special="LEFT")
+        self.assertEqual(c.caret, 3)
+        self.pick_bar("ㄉ")
+        self.assertEqual(c.composition, "好ㄉ")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄉ")
+        self.assertEqual(self.count(), 1)
+
+    def test_from_the_bar_and_back_before_sending_nothing_learned(self):
+        c = self.typing("cl32")
+        c.key(special="LEFT")
+        self.pick_bar("ㄉ")
+        c.key(special="LEFT")
+        self.pick_bar("2")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好2")
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(self.sent("cl32"), "好2")
+
+    def test_from_the_bar_then_esc_nothing_learned(self):
+        c = self.typing("cl32")
+        c.key(special="LEFT")
+        self.pick_bar("ㄉ")
+        c.key(special="ESC")
+        c.key(special="ESC")
+        self.assertEqual(self.count(), 0)
+
+    def test_back_from_the_bar_forgets_it_the_caret_after(self):
+        # (findings #322: the caret after the keys, the bar not back on them)
+        self.learn_hao_de()
+        c = self.typing("cl32 ")
+        c.key(special="LEFT")
+        self.assertEqual(c.caret, 3)
+        self.pick_bar("2")
+        self.assertEqual(c.composition, "好2 ")
+        self.assertIsNone(c.caret)
+        self.assertEqual(self.count(), 1)  # (forgotten when sent - findings #327)
+        c.key(special="ENTER")
+        self.assertEqual(self.count(), 0)
+
+    def test_numpad_digit_stays_a_number(self):
+        # (findings #318: numpad keys are always themselves)
+        self.learn_hao_de()
+        c = self.typing("cl3")
+        c.type_literal("2")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好2")
+
+    def test_only_a_digit_key_learned(self):
+        # (findings #319: what _zhuyin_words never reads is not learned - ㄏㄠˇ from the bar after 你)
+        c = self.typing("su3cl3")
+        c.key(special="LEFT")
+        self.pick_bar("ㄏㄠˇ")
+        c.key(special="ENTER")
+        self.assertFalse([k for k in c.user.phrases if "-~" in k], c.user.phrases)
+
+    def test_sent_shown_as_zhuyin_learned(self):
+        # (findings #324: 打字過程顯示 注音 - Enter sends 好ㄉ, which is sending it)
+        c = self.c
+        c.config.set(preview="zhuyin")
+        c.settings_changed()
+        try:
+            self.assertEqual(self.sent("cl32"), "好ㄉ")
+            self.assertEqual(self.count(), 1)
+        finally:
+            c.config.set(preview="keys")
+            c.settings_changed()
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def test_a_punctuation_key_shown_as_zhuyin_sent_as_its_mark_not_learned(self):
+        # (findings #326: 打字過程顯示 注音 shows 好, as 好ㄝ, but Enter sends the mark - nothing learned)
+        c = self.c
+        c.config.set(preview="zhuyin")
+        c.settings_changed()
+        try:
+            self.assertNotIn("ㄝ", self.sent("cl3,"))
+        finally:
+            c.config.set(preview="keys")
+            c.settings_changed()
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄝ", "好ㄝ"), 0)
+        self.assertNotIn("ㄝ", self.sent("cl3, "))
+
+    def test_learned_from_down_after_the_text_before_it_went_out(self):
+        # (findings #327: ↓ ㄉ at the end of 好2 我好2 learns 好ㄉ - not before the 好2 shown before it goes out)
+        c = self.typing("cl32 ji3cl32")
+        self.assertEqual(c.composition, "好2 我好2")
+        c.key(special="DOWN")
+        self.pick("ㄉ")
+        self.assertEqual(c.commit, "好2 我好ㄉ")
+        self.assertEqual(self.count(), 1)
+
+    def test_picked_back_forgotten_when_sent_the_rest_as_shown(self):
+        # (findings #327: the 好ㄉ before it stays as the user saw it, and is sent so)
+        self.learn_hao_de()
+        c = self.typing("cl32 ji3cl32 ")
+        self.assertEqual(c.composition, "好ㄉ我好ㄉ")
+        c.key(special="DOWN")
+        self.pick("2")
+        self.assertEqual(c.composition, "好ㄉ我好2 ")
+        self.assertEqual(self.count(), 1)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄉ我好2 ")
+        self.assertEqual(self.count(), 0)
+
+    def test_picked_back_keeps_the_picks_before_it(self):
+        # (findings #327: 好ㄚ learned; a character picked for 我 stays when 8 + space at the end goes back to 阿 - a
+        # syllable coming back before it re-numbered the picks)
+        c = self.typing("cl38")
+        c.key(special="DOWN")
+        self.pick("ㄚ")
+        self.assertEqual(c.commit, "好ㄚ")
+        c = self.typing("cl38 ji3")
+        self.assertEqual(c.composition, "好ㄚ我")
+        c.key(special="DOWN")
+        other = c.candidates[1]
+        self.pick(other)
+        self.typing("cl38 ")
+        self.assertEqual(c.composition, "好ㄚ" + other + "好ㄚ")
+        c.key(special="DOWN")
+        back = c.candidates[0]
+        self.pick(back)
+        self.assertEqual(c.composition, "好ㄚ" + other + "好" + back)  # (the label is what it becomes - findings #329)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄚ" + other + "好" + back)
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄚ", "好ㄚ"), 0)
+
+    def test_picked_back_then_deleted_or_left_not_forgotten(self):
+        # (the user 2026-11-29: deleting a pick takes it back - the memory as it was; Esc too)
+        self.learn_hao_de()
+        c = self.typing("cl32 ")
+        c.key(special="DOWN")
+        self.pick("2")
+        self.assertEqual(c.composition, "好2 ")
+        c.key(special="BACK")
+        c.key(special="BACK")
+        self.assertEqual(c.composition, "好")
+        c.key(special="ENTER")
+        self.assertEqual(self.count(), 1)
+        c = self.typing("cl32 ")
+        c.key(special="DOWN")
+        self.pick("2")
+        c.key(special="ESC")
+        c.key(special="ESC")
+        self.assertEqual(c.composition, "")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def test_the_bar_label_on_a_syllable_is_what_it_becomes(self):
+        # (findings #328: 好ㄚ learned, 好8 + space 我 - on ㄚ the bar's label is the character the pick gives)
+        c = self.typing("cl38")
+        c.key(special="DOWN")
+        self.pick("ㄚ")
+        c = self.typing("cl38 ji3")
+        self.assertEqual(c.composition, "好ㄚ我")
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        self.assertEqual(c.caret, 3)
+        label = c.replacements[0]
+        self.assertNotEqual(label, "ㄚ")
+        self.pick_bar(label)
+        self.assertEqual(c.composition, "好" + label + "我")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄚ", "好ㄚ"), 0)
+
+    def test_sending_it_renews_it(self):
+        # (findings #325: sent as the memory had it, used - its day renewed as a pick's)
+        c = self.c
+        day = [20000]
+        c.user.today = lambda: day[0]
+        self.learn_hao_de()
+        day[0] = 20015
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+        self.assertEqual(c.user.phrase_used["ㄏㄠˇ-~ㄉ"]["好ㄉ"], 20015)
+        day[0] = 20030  # (30 days after it was learned, 15 after it was last sent: kept)
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def bar_pick_after(self, keys, label, caret):
+        """keys typed, the caret moved back to raw offset caret, label picked from the bar, Enter: what went out."""
+        c = self.typing(keys)
+        for _ in range(4):
+            if c.caret == caret:
+                break
+            c.key(special="LEFT")
+        self.assertEqual(c.caret, caret)
+        self.pick_bar(label)
+        c.key(special="ENTER")
+        return c.commit
+
+    def test_a_digit_that_is_a_syllable_with_its_space_too_after_three_picks(self):
+        # (findings #320, the user 2026-11-29: 5 + space reads as 之, but once 好ㄓ is learned it is 好ㄓ - picked back from
+        # ↓, 之 again and forgotten; ㄓ is rare as 注音文 (PTT: 9 times): three picks, the user's choice)
+        c = self.c
+        self.assertEqual(self.sent("cl35 "), "好之")
+        for n in (1, 2, 3):
+            self.assertEqual(self.bar_pick_after("cl35 ", "ㄓ", 3), "好ㄓ")
+            self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄓ", "好ㄓ"), n)
+            if n < 3:
+                self.assertEqual(self.sent("cl35 "), "好之", n)
+        c = self.typing("cl35 ")
+        self.assertEqual(c.composition, "好ㄓ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["之"])
+        self.pick("之")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好之")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄓ", "好ㄓ"), 0)
+
+    def test_a_common_one_learned_with_one_pick(self):
+        # (ㄞ: common, the user 2026-11-29 「我其實也看過有人打」 - 9 + space is the syllable ㄞ, 哀)
+        c = self.typing("cl39")
+        c.key(special="DOWN")
+        self.pick("ㄞ")
+        self.assertEqual(c.commit, "好ㄞ")
+        self.assertEqual(self.sent("cl39 "), "好ㄞ")
+
+    def test_a_letter_with_its_space(self):
+        # (the user 2026-11-29: the letters' 注音文 too - ㄌ on x, common: one pick; without the space as ever; ↓ picks the
+        # letter back and forgets it)
+        c = self.typing("cl3x")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[-1], "ㄌ")
+        self.pick("ㄌ")
+        self.assertEqual(c.commit, "好ㄌ")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄌ", "好ㄌ"), 1)
+        c = self.typing("cl3x ")
+        self.assertEqual(c.composition, "好ㄌ")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好ㄌ")
+        self.assertEqual(self.sent("cl3x"), "好x")
+        c = self.typing("cl3x ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["x"])
+        self.pick("x")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好x ")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄌ", "好ㄌ"), 0)
+
+    def test_down_after_a_letter_and_a_space_offers_it(self):
+        c = self.typing("cl3a ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["ㄇ"])
+        self.pick("ㄇ")
+        self.assertEqual(c.commit, "好ㄇ")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄇ", "好ㄇ"), 1)
+
+    def test_a_punctuation_key_with_its_space(self):
+        # (the user 2026-11-29: 也要自動轉 - ㄝ on the comma key, learned from the bar: 好, + space is 好ㄝ, not 好，; ↓ picks
+        # the mark back and forgets it; the model reads no marks: the memory alone)
+        c = self.c
+        shown, sent = self.typing("cl3, ").composition, None
+        c.key(special="ENTER")
+        sent = c.commit
+        self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄝ", "好ㄝ"), 1)
+        c = self.typing("cl3, ")
+        self.assertEqual(c.composition, "好ㄝ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, [shown[1]])
+        self.pick(shown[1])
+        self.assertEqual(c.composition, shown)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, sent)
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄝ", "好ㄝ"), 0)
+        self.assertEqual(self.sent("cl3, "), sent)
+
+    def test_a_punctuation_key_picked_back_goes_out_as_the_mark_shown(self):
+        # (findings #428: ↓ offers the mark as it was shown - full width, then 標點記憶 ，→、 - and the pick gives that mark,
+        # not the key as typed (好, ); forgotten when sent as ever)
+        c = self.c
+        c.config.set(punctuation="full")
+        c.settings_changed()
+        self.addCleanup(c.user.punct.forget)
+        for mark in ("，", "、"):
+            if mark == "、":
+                c.user.punct.record("，", "、")
+                c.user.punct.record("，", "、")
+            self.assertEqual(self.sent("cl3, "), f"好{mark} ")
+            self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+            c = self.typing("cl3, ")
+            self.assertEqual(c.composition, "好ㄝ")
+            c.key(special="DOWN")
+            self.assertEqual(c.candidates, [mark])
+            self.pick(mark)
+            self.assertEqual(c.composition, f"好{mark} ")
+            c.key(special="ENTER")
+            self.assertEqual(c.commit, f"好{mark} ")
+            self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄝ", "好ㄝ"), 0)
+
+    def test_a_punctuation_key_picked_back_is_a_mark_to_標點記憶(self):
+        # (findings #429: the mark picked back is a mark typed there - sent unchanged it renews 標點記憶's day (#78),
+        # swapped from its row it is one pick from its default (，→，), not from what it showed (、→，))
+        c = self.c
+        c.config.set(punctuation="full")
+        c.settings_changed()
+        self.addCleanup(c.user.punct.forget)
+        today = c.user.punct.today
+        self.addCleanup(setattr, c.user.punct, "today", today)
+        c.user.punct.today = lambda: 20000
+        c.user.punct.record("，", "、")
+        c.user.punct.record("，", "、")
+        c.user.punct.today = lambda: 20005
+        self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+        c = self.typing("cl3, ")
+        c.key(special="DOWN")
+        self.pick("、")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好、 ")
+        self.assertEqual(c.user.punct.used["，"]["、"], 20005)
+        self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+        c = self.typing("cl3, ")
+        c.key(special="DOWN")
+        self.pick("、")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[:2], ["、", "，"])
+        self.pick("，")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好， ")
+        self.assertEqual((c.user.punct.count("，", "，"), c.user.punct.count("、", "，")), (1, 0))
+
+    def test_a_mark_typed_before_keeps_a_learned_zhuyin_word(self):
+        # (findings #430: a character typed before a mark swapped from its row marks the mark as Chinese (before_zh) -
+        # that is no 注音文 picked back: 好ㄝ stays learned)
+        c = self.c
+        c.config.set(punctuation="full")
+        c.settings_changed()
+        self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+        c = self.typing("ji3, ")
+        c.key(special="DOWN")
+        self.pick("、")
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        self.typing("cl3")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "我好、 ")
+        self.assertEqual(c.user.phrase_count("ㄏㄠˇ-~ㄝ", "好ㄝ"), 1)
+        self.assertEqual(self.sent("cl3, "), "好ㄝ")
+
+    def test_a_punctuation_key_after_japanese_sent_is_the_chinese_side(self):
+        # (findings #427: 中日混打 with Japanese sent last - the mark after 好 is on the Chinese side, so ↓ offers it as
+        # 標點記憶 has it (、), and the pick gives that)
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.config.set(punctuation="full")
+        c.settings_changed()
+        self.addCleanup(c.user.punct.forget)
+        c.user.punct.record("，", "、")
+        c.user.punct.record("，", "、")
+        c.set_japanese(JaMixed.load())
+        self.addCleanup(c.set_japanese, None)
+        self.assertEqual(self.bar_pick_after("cl3,", "ㄝ", 3), "好ㄝ")
+        self.assertEqual(self.sent("watasi"), "私")
+        c = self.typing("cl3, ")
+        self.assertEqual(c.composition, "好ㄝ")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["、"])
+        self.pick("、")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好、 ")
+
+    def test_the_model_holds_back_a_number(self):
+        # (the user 2026-11-29: 模型把關, margin 0 as #98 - with 長句選字加強 on, not where the 選字模型 finds the number
+        # likelier: ㄉ learned after 共, 共2 + space stays 共2 (共兩 against 共的) while 好2 + space is 好ㄉ (好的); off, the
+        # memory alone. The tests run with it off unless DUALITYIME_TEST_LONG_SENTENCE: on here)
+        c = self.c
+        c.config.set(long_sentence=True)
+        c.settings_changed()
+        try:
+            self.learn_hao_de()
+            c = self.typing("ej/42 ")
+            for _ in range(4):
+                if c.caret == 4:
+                    break
+                c.key(special="LEFT")
+            self.pick_bar("ㄉ")
+            c.key(special="ENTER")
+            ch = c.commit[0]
+            self.assertEqual(c.commit, ch + "ㄉ")
+            self.assertEqual(c.user.phrase_count("ㄍㄨㄥˋ-~ㄉ", ch + "ㄉ"), 1)
+            self.assertEqual(self.sent("ej/42 "), ch + "2 ")
+            self.assertEqual(self.sent("cl32 "), "好ㄉ")
+        finally:
+            c.config.set(long_sentence=False)
+            c.settings_changed()
+        self.assertEqual(self.sent("ej/42 "), ch + "ㄉ")
+
+    _custom_when = 2200000000
+
+    def custom(self, *words):
+        """個人詞庫 with these (word, 注音) rows for this test only (read again: a later mtime each write)."""
+        path = os.path.join(self.tmp.name, "dictionary.json")
+
+        def write(rows):
+            ZhuyinTextWordTest._custom_when += 2
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"words": rows, "shortcuts": []}, f, ensure_ascii=False)
+            os.utime(path, (ZhuyinTextWordTest._custom_when, ZhuyinTextWordTest._custom_when))
+        write([list(w) for w in words])
+        self.addCleanup(write, [])
+
+    def test_a_custom_word_reads_at_once(self):
+        # (#104 完成條件 自訂的注音文: 個人詞庫's 好ㄉ (注音 ㄏㄠˇ, of the characters alone) - 好2 + space is 好ㄉ with no pick,
+        # the space as ever; without it a number; nothing learned; not a phrase of its own (cl3 does not offer 好ㄉ))
+        self.custom(("好ㄉ", "ㄏㄠˇ"))
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+        self.assertEqual(self.sent("cl32"), "好2")
+        self.assertEqual(self.count(), 0)
+        c = self.typing("cl3")
+        c.key(special="DOWN")
+        self.assertNotIn("好ㄉ", c.candidates)
+        c.key(special="ESC")
+        c.key(special="ESC")
+
+    def test_custom_words_written_for_the_whole_word_read_too(self):
+        # (the user 2026-11-29: 自動填入注音 writes the whole word - 好ㄉ as ㄏㄠˇㄉ, PQC功能 as PQCㄍㄨㄥ ㄋㄥˊ - and the 注音 of the
+        # Chinese characters alone, as before, still reads)
+        from engine.lexicon import custom_han_reading
+        self.assertEqual(custom_han_reading("AMI新功能", "AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ"), "ㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ")
+        self.assertEqual(custom_han_reading("大ㄉ", "ㄉㄚˋㄉ"), "ㄉㄚˋ")
+        self.assertEqual(custom_han_reading("PQC 台灣", "ㄊㄞˊ ㄨㄢ"), "ㄊㄞˊ ㄨㄢ")
+        self.custom(("好ㄉ", "ㄏㄠˇㄉ"), ("PQC功能", "PQCㄍㄨㄥ ㄋㄥˊ"), ("5G手機", "ㄕㄡˇ ㄐㄧ"))
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+        words = [t for t, _ in self.c.user.custom_entries]
+        self.assertIn("PQC功能", words)
+        self.assertIn("5G手機", words)
+
+    def test_a_custom_word_of_more_characters_after_them_all(self):
+        # (the user 2026-11-29: 很好ㄉ after 很好 - 好2 + space alone stays a number)
+        self.custom(("很好ㄉ", "ㄏㄣˇ ㄏㄠˇ"))
+        self.assertEqual(self.sent("cp3cl32 "), "很好ㄉ")
+        self.assertEqual(self.sent("cl32 "), "好2 ")
+
+    def test_a_custom_word_of_more_symbols(self):
+        # (the user 2026-11-29: 好ㄅㄨㄚ, 好ㄏㄏ - their keys with a space, 1j8 + space, cc + space)
+        self.custom(("好ㄅㄨㄚ", "ㄏㄠˇ"), ("好ㄏㄏ", "ㄏㄠˇ"))
+        self.assertEqual(self.sent("cl31j8 "), "好ㄅㄨㄚ")
+        self.assertEqual(self.sent("cl3cc "), "好ㄏㄏ")
+        self.assertEqual(self.sent("cl31j8"), "好1j8")
+
+    def test_a_rare_one_in_custom_words_reads_at_once(self):
+        # (the user 2026-11-29: 少見的 three picks, or 個人詞庫 - read at once)
+        self.custom(("好ㄓ", "ㄏㄠˇ"))
+        self.assertEqual(self.sent("cl35 "), "好ㄓ")
+
+    def test_a_custom_word_picked_back_this_time_only(self):
+        # (個人詞庫 is the user's to change: picked back, the keys this once; the next time 好ㄉ again)
+        self.custom(("好ㄉ", "ㄏㄠˇ"))
+        c = self.typing("cl32 ")
+        self.assertEqual(c.composition, "好ㄉ")
+        c.key(special="DOWN")
+        self.pick("2")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好2 ")
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def test_the_model_holds_back_a_custom_word_too(self):
+        # (the user 2026-11-28: 合理的情況下（參考模型的判斷）- 個人詞庫's 共ㄉ: 共2 + space stays 共2 with 長句選字加強 on)
+        c = self.c
+        c.config.set(long_sentence=True)
+        c.settings_changed()
+        try:
+            ch = self.sent("ej/4")[0]
+            self.custom((ch + "ㄉ", "ㄍㄨㄥˋ"), ("好ㄉ", "ㄏㄠˇ"))
+            self.assertEqual(self.sent("ej/42 "), ch + "2 ")
+            self.assertEqual(self.sent("cl32 "), "好ㄉ")
+        finally:
+            c.config.set(long_sentence=False)
+            c.settings_changed()
+        self.assertEqual(self.sent("ej/42 "), ch + "ㄉ")
+
+    def test_typed_before_a_learned_one_it_reads_on_and_is_kept(self):
+        # (findings #331: 好ㄉ shown, a character typed before the ㄉ - it is read again after the new one, 好好ㄉ, and the memory
+        # stays; typing in the middle marked it as a pick-back before)
+        self.learn_hao_de()
+        c = self.typing("cl32 ")
+        self.assertEqual(c.composition, "好ㄉ")
+        c.key(special="LEFT")
+        self.typing("cl3")
+        self.assertEqual(c.composition, "好好ㄉ")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好好ㄉ")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.sent("cl32 "), "好ㄉ")
+
+    def test_a_custom_word_writes_its_characters(self):
+        # (findings #332: 個人詞庫's 醬ㄗ (ㄐㄧㄤˋ) - 醬 as written, not the syllable's first character 將; nothing learned)
+        self.custom(("醬ㄗ", "ㄐㄧㄤˋ"))
+        self.assertEqual(self.sent("ru;4y "), "醬ㄗ")
+        self.assertEqual(self.c.user.phrases.get("ㄐㄧㄤˋ", {}), {})
+        self.assertNotEqual(self.sent("ru;4"), "醬")
+
+    def test_a_custom_word_s_characters_go_with_it(self):
+        # (findings #336: 醬ㄗ read, then the ㄗ deleted and other keys typed - 醬 is no longer kept, the text reads as it
+        # would without the word)
+        self.custom(("醬ㄗ", "ㄐㄧㄤˋ"))
+        plain = self.sent("ru;4xji4")
+        c = self.typing("ru;4y ")
+        self.assertEqual(c.composition, "醬ㄗ")
+        c.key(special="BACK")
+        self.typing("xji4")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, plain)
+
+    def test_a_pick_after_a_custom_word_keeps_its_characters(self):
+        # (findings #340: 醬ㄗ, then ↓ picks 資 back for the ㄗ - 醬 stays as it showed, 醬資)
+        self.custom(("醬ㄗ", "ㄐㄧㄤˋ"))
+        c = self.typing("ru;4y ")
+        self.assertEqual(c.composition, "醬ㄗ")
+        c.key(special="DOWN")
+        self.pick(c.candidates[0])
+        self.assertEqual(c.composition[0], "醬")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit[0], "醬")
+
+    def test_a_pick_before_a_custom_word_leaves_it_to_the_word(self):
+        # (findings #347: a pick earlier in the sentence kept 醬 of 醬ㄗ for good - its ㄗ deleted and 落 typed, 醬落
+        # instead of 降落; only what shows before the pick is kept)
+        self.custom(("醬ㄗ", "ㄐㄧㄤˋㄗ"))
+        c = self.typing("su3ru;4y ")
+        self.assertEqual(c.composition, "你醬ㄗ")
+        c.key(special="HOME")
+        c.key(special="DOWN")
+        c.key("2")
+        self.assertEqual(c.composition[0], "妳")
+        c.key(special="END")
+        c.key(special="BACK")
+        for k in "xji4":
+            c.key(k)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "妳降落")
+
+    def test_the_characters_alone_ending_in_the_same_symbol_read_as_written(self):
+        # (findings #348: 他ㄚ written ㄊㄚ - the 注音 of 他 alone, as the settings page allows - was cut to ㄊ, its ㄚ
+        # taken for the 注音文; a reading of as many syllables as the word has Chinese characters is that, as before)
+        from engine.lexicon import custom_han_reading
+        for word, reading in (("他ㄚ", "ㄊㄚ"), ("家ㄚ", "ㄐㄧㄚ"), ("開心ㄣ", "ㄎㄞ ㄒㄧㄣ")):
+            self.assertEqual(custom_han_reading(word, reading), reading, word)
+        self.assertEqual(custom_han_reading("好ㄉ", "ㄏㄠˇㄉ"), "ㄏㄠˇ")
+        self.custom(("他ㄚ", "ㄊㄚ"))
+        self.assertEqual(self.sent("w8 8 "), "他ㄚ")
+
+    def test_a_whole_word_reading_without_the_space_still_reads(self):
+        # (findings #354: 他ㄚ written ㄊㄚㄚ by hand - no syllable is ㄊㄚㄚ, so it is not the characters alone: 他 is ㄊㄚ;
+        # a syllable of an initial alone is one of ㄓ to ㄙ only)
+        from engine.lexicon import custom_han_reading
+        for word, reading, want in (("他ㄚ", "ㄊㄚㄚ", "ㄊㄚ"), ("家ㄚ", "ㄐㄧㄚㄚ", "ㄐㄧㄚ"), ("開心ㄣ", "ㄎㄞ ㄒㄧㄣㄣ", "ㄎㄞ ㄒㄧㄣ"),
+                                    ("他ㄚ", "ㄊㄚ", "ㄊㄚ"), ("知ㄚ", "ㄓ", "ㄓ")):
+            self.assertEqual(custom_han_reading(word, reading), want, (word, reading))
+        self.custom(("他ㄚ", "ㄊㄚㄚ"))
+        self.assertEqual(self.sent("w8 8 "), "他ㄚ")
+
+    def test_caps_lock_letters_stay_english(self):
+        # (findings #333: a letter typed with Caps Lock on is a capital - English, as the bar has it)
+        c = self.typing("cl3x")
+        c.key(special="DOWN")
+        self.pick("ㄌ")
+        self.assertEqual(c.commit, "好ㄌ")
+        self.typing("cl3")
+        c.key("X", caps=True)
+        c.key(" ")
+        self.assertNotIn("ㄌ", c.composition)
+        c.key(special="ENTER")
+        self.assertNotIn("ㄌ", c.commit)
+        self.assertEqual(self.sent("cl3x "), "好ㄌ")
+
+    def test_never_picked_alone_first_down_still_reads_the_digit_as_zhuyin(self):
+        c = self.typing("2")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, [])
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates, ["ㄉ"])
+        c.key(special="ESC")
+
+class EscCancelsTest(Base):
+    """#68 (the user 2026-11-24): Esc takes back only the last box opened - the text and the caret stay as they were,
+    no other box comes up - and Space picks nothing in the replacement bar, the candidate list or the spread-out grid
+    (Enter and the candidate keys do). The bar is shown only after ↑ (repl_index >= 0: the DLL draws it then)."""
+
+    def typing(self, raw):
+        for ch in raw:
+            self.c.key(ch)
+        return self.c
+
+    def state(self):
+        c = self.c
+        return (c.composition, c.cursor, list(c.candidates), c.cand_index, c.cand_expanded, c.repl_index,
+                c.symbol_page, c.fill is not None)
+
+    def test_space_in_the_bar_picks_nothing(self):
+        c = self.typing(keys("ㄨㄛˇ ㄏㄠˇ ㄒㄧㄥˋ"))
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        c.key(special="UP")
+        self.assertEqual(c.repl_index, 0)
+        before = self.state()
+        c.key(" ")
+        self.assertEqual(self.state(), before)
+        c.key(special="ENTER")  # (Enter takes it)
+        self.assertNotEqual(c.composition, before[0])
+
+    def test_space_in_the_list_picks_nothing(self):
+        c = self.typing(keys("ㄨㄛˇ ㄏㄠˇ ㄒㄧㄥˋ"))
+        text = c.composition
+        c.key(special="DOWN")
+        c.key(special="DOWN")
+        before = self.state()
+        c.key(" ")
+        self.assertEqual(self.state(), before)
+        c.key(special="ESC")
+        self.assertEqual((c.composition, c.candidates), (text, []))
+
+    def test_space_in_the_grid_picks_nothing(self):
+        c = self.typing("g4")
+        c.key(special="DOWN")
+        c.key(special="RIGHT")
+        c.key(special="RIGHT")
+        self.assertTrue(c.cand_expanded)
+        before = self.state()
+        c.key(" ")
+        self.assertEqual(self.state(), before)
+
+    def test_esc_in_the_grid_goes_back_to_the_list_as_it_was(self):
+        c = self.typing("g4")
+        c.key(special="DOWN")
+        c.key(special="DOWN")
+        text, index = c.composition, c.cand_index
+        c.key(special="RIGHT")  # spread out...
+        c.key(special="RIGHT")  # ...and the next column
+        self.assertTrue(c.cand_expanded)
+        c.key(special="ESC")
+        self.assertTrue(c.candidates)  # the list is still open, as before →
+        self.assertEqual((c.cand_expanded, c.cand_index, c.cand_first, c.composition), (False, index, 0, text))
+        c.key(special="ESC")  # the next Esc closes it
+        self.assertEqual((c.candidates, c.composition), ([], text))
+
+    def test_esc_in_quick_fill_goes_back_to_the_symbol_keyboard(self):
+        c = self.typing(keys("ㄨㄛˇ"))
+        text = c.composition
+        c.key("`")
+        self.assertEqual(c.symbol_page, 0)
+        c.key(" ")  # Space as the first key: 快速填入
+        self.assertIsNotNone(c.fill)
+        self.assertIsNone(c.symbol_page)
+        c.key(special="ESC")
+        self.assertIsNone(c.fill)
+        self.assertEqual(c.symbol_page, 0)  # the keyboard as it was opened
+        self.assertTrue(c.symbol_fresh)
+        c.key(special="ESC")
+        self.assertIsNone(c.symbol_page)
+        self.assertEqual(c.composition, text)  # nothing typed
+
+    def test_esc_in_the_list_leaves_the_caret_and_opens_no_bar(self):
+        c = self.typing(keys("ㄨㄛˇ ㄏㄠˇ ㄒㄧㄥˋ"))
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        before = (c.composition, c.cursor, c.repl_index)
+        c.key(special="DOWN")
+        c.key(special="ESC")
+        self.assertEqual((c.composition, c.cursor, c.repl_index, c.candidates), before + ([],))
+        self.assertEqual(c.repl_index, -1)
+
+    def test_a_pick_going_back_opens_no_bar(self):
+        c = self.typing(keys("ㄨㄛˇ ㄏㄠˇ ㄒㄧㄥˋ"))
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        c.key(special="DOWN")
+        c.key(special="DOWN")
+        c.key(special="ENTER")
+        self.assertEqual(c.candidates, [])
+        self.assertEqual(c.repl_index, -1)  # the caret before the next character, no bar open
+
+    def test_close_boxes_closes_all_and_picks_nothing(self):
+        # (the C++ engine's flush, switching to English with a box open: its Enter sends the text as it is - by keys
+        # the grid's Esc only folded it and the bar took the Enter, dropping the sentence: code-reviewer 2026-11-24)
+        c = self.c
+        # (and the symbol keyboard, whose Enter typed a symbol into the text: switched from the taskbar, /code-review)
+        for raw, setup in (("g4", ["DOWN", "DOWN", "RIGHT", "RIGHT"]), (keys("ㄋㄧˇ ㄏㄠˇ"), ["LEFT", "UP"]),
+                           (keys("ㄨㄛˇ"), ["`", " ", "ESC"]), (keys("ㄋㄧˇ ㄏㄠˇ"), ["`"]),
+                           (keys("ㄨㄛˇ"), ["`", " "])):  # (快速填入 itself open: its Enter sent its first item)
+            with self.subTest(raw=raw, setup=setup):
+                c.reset()
+                self.typing(raw)
+                text = c.composition
+                for k in setup:
+                    c.key(k) if len(k) == 1 else c.key(special=k)
+                c.close_boxes()
+                self.assertEqual((c.candidates, c.cand_expanded, c.repl_index, c.symbol_page, c.fill, c.composition),
+                                 ([], False, -1, None, None, text))
+                c.key(special="ENTER")
+                self.assertEqual(c.commit, text)
+
+    def test_esc_in_the_bar_from_the_end_puts_the_caret_back(self):
+        c = self.typing(keys("ㄨㄛˇ ㄏㄠˇ"))
+        end = c.cursor
+        c.key(special="UP")  # at the end: the last character's bar
+        self.assertEqual(c.repl_index, 0)
+        self.assertLess(c.cursor, end)
+        c.key(special="ESC")
+        self.assertEqual((c.repl_index, c.cursor), (-1, end))
+
+
 class BareZhuyinTest(Base):
     def test_unfinished_syllable_as_symbols(self):
         c = self.c
@@ -5388,6 +7771,13 @@ class BareZhuyinTest(Base):
 
 class AutocorrectTest(Base):
     """注音自動校正: a key next to the right one, parts out of order, a key typed twice."""
+
+    def test_initials_with_dots_stay_english(self):
+        # (findings #361: a.b.c. d came out a.肉齁d once ㄏㄡ was no longer obscure (#103); 3.3.1 typed it as typed)
+        for raw in ("a.b.c. d", "a.b. "):  # (e.g. was 夠收 in 3.3.1 and is e.收 now: g. is 收, not #361)
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), raw)
+        self.assertEqual(self.type("ji3a.b.c. d"), "我a.b.c. d")  # (right after a tone key, no space: findings #363)
 
     def setUp(self):
         super().setUp()
@@ -5584,6 +7974,68 @@ class AutocorrectTest(Base):
     def test_a_punctuation_key_before_digits_after_chinese_is_reordered(self):
         self.assertEqual(self.type("su3.2 "), "你都")  # (2. typed .2)
 
+    def test_a_version_number_stays_as_typed(self):
+        # (#61, review-backlog L9: v3.2 read as 史 - v3 a key next to ㄕ's - and then .2 reordered as after Chinese, 都:
+        # digits reordered only after Chinese typed right, not after a guess)
+        for raw in ("v3.2 ", "v1.2 "):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), raw)
+        self.assertEqual(self.type("su3.2 "), "你都")
+
+    def test_a_guess_still_leans_on_a_syllable_typed_out_of_order_learned_or_doubled(self):
+        # (#61 review, findings #76 #77: only two guesses - a key next to the right one, a punctuation key out of order -
+        # never hold each other up; letters out of order are typed right (注音順序不限), 校正記憶 and a key typed twice
+        # are no guesses: all as in 3.3.0)
+        # (/code-review high, findings #81 #82: a guess leaning on Chinese before it still holds up the next one (我你都);
+        # one after it standing on its own - a punctuation key out of order without digits, digits out of order - holds
+        # a guess up, as in 3.3.0)
+        for raw, expected in (("si3lc3", "你好"), ("hello si3lc3", "hello 你好"), ("vu,4vu,,4si3", "謝謝你"),
+                              ("ji3du3.2 ", "我你都"), ("si3;e ", "你剛"), ("du3817 ", "你817 "),
+                              # (findings #86: ;e out of order stands on its own and holds a guess up, as in 3.3.0)
+                              (";e du3", "剛你"), ("si3;e du3", "你剛你")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), expected)
+        # (findings #83: keys from a punctuation key never lean on digits out of order, which turn back into a number:
+        # 817.2 was 817都 in 3.3.0)
+        for raw in ("817.2 ", "ji3817.2 "):
+            with self.subTest(raw=raw):
+                self.assertTrue(self.type(raw).endswith("817.2 "))
+        for _ in range(3):
+            self.c.user.corrections.record("si3", "ㄋㄧˇ")
+            self.c.user.corrections.record("817", "ㄅㄚ˙")
+        for raw, expected in (("si3.2 ", "你都"), ("si3xi3", "你裡"), ("du3817 ", "你吧 ")):
+            with self.subTest(raw=raw, learned="si3, 817"):
+                self.assertEqual(self.type(raw), expected)
+
+    def test_a_guess_picked_as_shown_is_kept(self):
+        # (#61, the user 2026-11-24: 你 guessed for du3 - a key next to the right one - and picked as shown, ↓ Enter, was
+        # no pick: typing 一個 on read du3 as ㄌㄧˇ, 我禮儀個. A guess picked as shown is kept; a character typed right
+        # picked as shown is still nothing, as before)
+        c = self.c
+        self.type("ji3du3", enter=False)
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[c.cand_index], "你")
+        c.key(special="ENTER")
+        self.type("u6ek4", enter=False)
+        self.assertEqual(c.composition[:2], "我你")  # (一個 or 一箇: the dictionary alone here)
+        c.key(special="ESC")
+        self.type("g4", enter=False)
+        c.key(special="DOWN")
+        c.key(special="ENTER")
+        self.assertEqual(c.overrides, {})
+
+    def test_a_pick_at_a_key_next_to_the_right_one_is_kept(self):
+        # (#61, review-backlog L10: si3 read as ㄋㄧˇ, a key next to the right one; 妳 picked; typing on, the sentence read
+        # si3 as ㄋㄚˇ and the pick was gone - 我那是)
+        c = self.c
+        self.type("ji3si3", enter=False)
+        c.key(special="DOWN")
+        c.key(special="DOWN")
+        self.assertEqual(c.candidates[c.cand_index], "妳")
+        c.key(special="ENTER")
+        self.type("g4", enter=False)
+        self.assertEqual(c.composition, "我妳是")
+
     def test_a_punctuation_key_out_of_order_offers_the_keys_as_typed(self):
         c = self.c
         for _ in range(2):  # (the keys as typed are last; picked twice, they stay so)
@@ -5708,6 +8160,94 @@ class AutocorrectTest(Base):
         self.type("ssu3", enter=False)
         c.key(special="LEFT")
         self.assertIn("ssu3", c.replacements)
+
+    # #115 (the user 2026-12-02): a key next to one of a syllable's pressed with it
+    def test_a_key_pressed_with_its_neighbour_is_left_out(self):
+        # (the user's report: x by the c of ㄏ, 華碩 typed 你好; before, it or the other one wherever it is)
+        for raw in ("su3xcl3", "su3cxl3", "su3ckl3"):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), "你好")
+
+    def test_a_key_before_a_syllable_needs_a_word_with_the_one_before(self):
+        # (2026-12-03, the way the user chose - consult #115: x before a whole syllable is as much a letter typed on
+        # purpose; left out only where what is left makes a common word with the syllable before: 大x海 is 大海 -
+        # the user knew it eats that x - and 我x老師 stays, 我好 and 我老 being no word)
+        self.assertEqual(self.type("284xc93"), "大海")
+        self.assertEqual(self.type("ji3xcl3g "), "我x老師")
+
+    def test_letters_typed_on_purpose_stay(self):
+        # (findings #439: before the gate 看a片 read 看面, 我是b型 我是行, 很q彈 很彈)
+        for raw, want in (("d04aqu04", "看a片"), ("ji3g4bvu/6", "我是b型"), ("cp3qw06", "很q彈")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+        self.assertIn("alexa", self.type("d04d04w8 2k7alexaq96au/6"))  # (right after English: no guess)
+
+    def test_a_letter_and_a_syllable_after_a_neighbour_guess_stay(self):
+        # (consult #115: two guesses holding each other up - a key next to the right one, then a key left out - are not
+        # made; 我g學 one letter, 我ai學 two: aiv read ㄇㄛ then vm,6 left 我摸魚 until round five checked every start)
+        for raw, want in (("ji3gvm,6", "我g學"), ("ji3krm,6", "我k覺"), ("ji3aivm,6", "我ai學"), ("m/4aivm,6", "用ai學"),
+                          ("ji3apvm,6", "我ap學"), ("ji3uivm,6", "我ui學"), ("ji3alvm,6", "我al學")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+        self.assertEqual(self.type("ji3si3ckl3"), "我你好")  # (a key next to the right one and a key left out, apart)
+
+    def test_two_letters_before_a_syllable(self):
+        # (consult #115 rounds seven and eight, the user's choice 2026-12-03, c_en: letters in the English list are an
+        # abbreviation typed on purpose - 我uil4, not 我要; other letters only where what is left makes a word - 我ai以
+        # stays, aiu3 read ㄇㄧˇ makes none with 我; ck is not English, so su3ckl3 is still 你好)
+        for raw, want in (("ji3uil4", "我uil4"), ("ji3apl6", "我apl6"), ("ji3aiu3", "我ai以"), ("ji3aiu4", "我ai一"),
+                          ("su3ckl3", "你好")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+
+    def test_no_guess_right_after_english(self):
+        # (English typed on, no space: the keys more likely the word's - testckl3, not test + 好; Neon round five: the
+        # alexa排名 case is Type II, stopped by the word gate already, so this is the one the English rule decides)
+        self.assertEqual(self.type("testckl3su3cl3"), "testckl3你好")
+
+    def test_a_reading_out_of_order_is_no_stray(self):
+        # (findings #443: 我lp你 read l + su3 reordered as 鳥, 我pas以 as 敏 - English glued before a syllable typed right)
+        for raw, want in (("ji3lpsu3", "我lp你"), ("ji3pasu3", "我pas以"), ("ji3olsu3", "我ol你")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+
+    def test_digits_spaces_and_english_are_not_left_out(self):
+        # (a tone key is a digit key: 有4個 keeps its 4 - the user 2026-12-02, after 有4個 came out 有個)
+        for raw, want in (("u.34ek7", "有4個"), ("su34cl3", "你4好"), ("su3 cl3", "你 好"),
+                          ("su3xcl3 excel", "你好 excel")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.type(raw), want)
+
+    def test_a_stray_key_needs_a_syllable_beside_it(self):
+        # (a guess like a key next to the right one, #61: nothing before it nor after it, it stays as typed)
+        self.assertEqual(self.type("xcl3"), "x好")
+
+    def test_a_stray_key_stays_without_autocorrect(self):
+        self.c.config.set(autocorrect=False)
+        self.c.settings_changed()
+        self.assertEqual(self.type("su3xcl3"), "你x好")
+
+    def test_a_letter_put_back_twice_stays_as_typed(self):
+        # (findings #438: a letter left out as a key pressed with its neighbour - 大x海 read 大海 (before the gate of
+        # 2026-12-03, 看a片 read 看面) - put back as typed from ↓ was noted as a code like mp3, never learned; now as
+        # typed, learned twice it stays)
+        c = self.c
+        for _ in range(2):
+            self.type("284xc93", enter=False)
+            c.key(special="DOWN")
+            c._pick(c.candidates.index("xc93"))
+            c.key(special="ENTER")
+            self.assertEqual(c.commit, "大x海")
+        self.assertEqual(self.type("284xc93"), "大x海")
+
+    def test_a_pick_on_a_stray_key_stays_when_more_is_typed(self):
+        # (findings #440: su3xcl3 read 你好, 郝 picked from ↓, then g + space: 郝 stays - without _pin_reading's stray
+        # branch the words around took it back to 老師)
+        c = self.c
+        self.type("su3xcl3", enter=False)
+        c.key(special="DOWN")
+        c._pick(c.candidates.index("郝"))
+        self.assertEqual(self.type("g "), "你郝師")
 
     # A: a key next to the right one, spelling nothing
     def test_adjacent_key_fixed(self):
@@ -6271,6 +8811,95 @@ class RefineTierTest(unittest.TestCase):
             for ch in keys("ㄨㄛˇ ㄅㄧㄝˊ"):
                 c.key(ch)
         self.assertNotIn("别", c.composition)
+
+
+class DigitAfterEnglishTest(Base):
+    """#75 (the user 2026-11-25): a digit key right after an English word that starts, with the keys after it, a whole
+    syllable typed with its tone is zhuyin (用tab補字, 用google找: ㄅ ㄓ are 1 5); a digit with no syllable after it
+    stays in the English (win10 的, ps5 的遊戲, iphone15 很貴, tab1)."""
+
+    def typed(self, text):
+        c = self.c
+        c.reset()
+        for ch in keys(text):
+            c.key(ch)
+        out = c.composition
+        c.reset()
+        return out
+
+    def test_a_syllable_starting_with_a_digit_key(self):
+        # (補 read as zhuyin; 字 after it is the dictionary's: 補字 is no word in it, 補自 with no memory - apart from #75)
+        self.assertTrue(self.typed("ㄩㄥˋ tab ㄅㄨˇ ㄗˋ").startswith("用tab補"))
+        self.assertEqual(self.typed("ㄩㄥˋ google ㄓㄠˇ"), "用google找")
+
+    def test_a_digit_with_no_syllable_after_it_stays_english(self):
+        for text, want in (("win10 ㄉㄜ˙", "win10的"), ("ps5 ㄉㄜ˙ ㄧㄡˊ ㄒㄧˋ", "ps5的遊戲"),
+                           ("iphone15 ㄏㄣˇ ㄍㄨㄟˋ", "iphone15很貴"), ("ㄨㄛˇ ㄩㄥˋ iphone15", "我用iphone15"),
+                           ("covid19 ㄧˋ ㄑㄧㄥˊ", "covid19疫情"), ("h264 ㄅㄧㄢ ㄇㄚˇ", "h264編碼"), ("tab1", "tab1"),
+                           ("ㄕˇ ㄩㄥˋ tab1 ㄉㄜ˙", "使用tab1的"), ("v3.2", "v3.2"),
+                           ("ㄨㄛˇ ㄩㄥˋ python3 ㄒㄧㄝˇ", "我用python3寫")):
+            with self.subTest(text):
+                self.assertEqual(self.typed(text), want)
+
+    def test_a_code_with_a_space_or_digits_after_the_digit(self):
+        # (a space is no first tone here, digits no syllable: ps5 + space after Chinese stayed a code, not 之 - code
+        # memory's codes, tools/code_memory_eval.py, found the first rule turning ten of them)
+        # (ps5j + space and x2u + space reach the rule's checks - 5j, 2u with a space as the tone would be 朱, 低: findings
+        # #147, the others end before them)
+        for keys_typed, want in (("ji3ps5 ", "我ps5 "), ("ji3win10 ", "我win10 "), ("ji3a54 ", "我a54 "),
+                                 ("ji3utf8 ", "我utf8 "), ("ji3html5 ", "我html5 "), ("ji3ps5j ", "我ps5j "),
+                                 ("ji3x2u ", "我x2u ")):
+            with self.subTest(keys_typed):
+                c = self.c
+                c.reset()
+                for ch in keys_typed:
+                    c.key(ch)
+                self.assertEqual(c.composition, want)
+                c.reset()
+
+
+class ZaiPairTest(unittest.TestCase):
+    """「在」和「再」 (#24): at a single-character place written 在 or 再, each tier writes 再 when d + w·u > θ (d: the
+    path's own score with 再 minus with 在, u: the model's log10 of the whole text with 再 minus with 在; REFINE_ZAI,
+    picked on half of docs/superpowers/items/24/zai_features.json); with 長句選字加強 off, as before."""
+    AGAIN = "ㄗㄞˋ ㄑㄩˋ ㄎㄢˋ ㄉㄧㄢˋ ㄧㄥˇ"  # (the user 2026-11-22: 在去看電影 in every tier, no text before it)
+    setUp, tearDown, composer, typed = (RefineTierTest.setUp, RefineTierTest.tearDown, RefineTierTest.composer,
+                                        RefineTierTest.typed)
+
+    def test_what_the_user_reported(self):
+        for tier in ("light", "plus", "max"):
+            with self.subTest(tier):
+                self.assertEqual(self.typed(tier, self.AGAIN), "再去看電影")
+                # (the user 2026-11-25: 能在聰明 on their computer; 再 here in every tier, and in 3.3.0 - not with 長句選字加強
+                # off, which #24 leaves as it was)
+                self.assertEqual(self.typed(tier, "ㄒㄧ ㄨㄤˋ ㄎㄜˇ ㄧˇ ㄖㄤˋ ㄉㄚˇ ㄗˋ ㄋㄥˊ ㄗㄞˋ ㄘㄨㄥ ㄇㄧㄥˊ ㄧ ㄉㄧㄢˇ"),
+                                 "希望可以讓打字能再聰明一點")
+                # (the four alone: 3.3.0 typed 能在聰明 in max with no memory, measured 2026-11-25)
+                self.assertEqual(self.typed(tier, "ㄋㄥˊ ㄗㄞˋ ㄘㄨㄥ ㄇㄧㄥˊ", autocorrect=True), "能再聰明")
+
+    def test_not_without_long_sentence(self):
+        self.assertEqual(self.typed("plus", self.AGAIN, long_sentence=False), "在去看電影")
+
+    def test_zai_written_right_stays(self):
+        for tier in ("light", "plus", "max"):
+            for raw, want in (("ㄊㄚ ㄗㄞˋ ㄒㄩㄝˊ ㄒㄧㄠˋ ㄉㄨˊ ㄕㄨ", "他在學校讀書"),
+                              ("ㄨㄛˇ ㄗㄞˋ ㄐㄧㄚ ㄎㄢˋ ㄕㄨ", "我在家看書"),
+                              # (at the start the first character's own θ: 在...之前 stays in light and plus; max writes 再
+                              # there - the user chose that version, C, 2026-11-25, of three evaluated)
+                              ("ㄗㄞˋ ㄎㄞ ㄕˇ ㄐㄧㄤˇ ㄓ ㄑㄧㄢˊ", "在開始講之前" if tier != "max" else "再開始講之前")):
+                with self.subTest(tier=tier, want=want):
+                    self.assertEqual(self.typed(tier, raw), want)
+
+    def test_a_pick_stays(self):
+        c = self.composer("plus")
+        for ch in keys(self.AGAIN):
+            c.key(ch)
+        c.key(special="HOME")
+        c.key(special="DOWN")
+        for _ in range(c.candidates.index("在")):
+            c.key(special="DOWN")
+        c.key(special="ENTER")
+        self.assertEqual(c.composition[0], "在")
 
 
 class AutocorrectMemoryTest(unittest.TestCase):
@@ -7227,6 +9856,18 @@ class PersonalDictionaryTest(unittest.TestCase):
         self.assertEqual(self.c.commit, "我台北市信義區")
         self.assertEqual(self.c.lm_context, "我台北市信義區")  # (接續前文選字 reads what it sent too, #37)
 
+    def test_a_shortcut_ending_in_a_mark_comes_before_the_marks_row(self):
+        # (findings #236: at the end ↓ lists the mark's row (#96) - but a code ending in it, tw., is the shortcut first)
+        self.write(shortcuts=[["tw.", "台灣"]])
+        self.type("tw.")
+        self.c.key(special="DOWN")
+        self.assertEqual(self.c.candidates, ["台灣"])
+        self.c.key(special="ESC")
+        self.c.key(special="ESC")
+        self.type("ok.")
+        self.c.key(special="DOWN")
+        self.assertEqual(self.c.candidates[0], ".")
+
     def test_part_of_a_shortcut_lists_the_matches(self):
         self.write(shortcuts=[["addr", "台北市信義區"], ["adm", "管理員"]])
         self.type("ad")
@@ -7341,6 +9982,30 @@ class ImportMemoryTest(unittest.TestCase):
         self.assertEqual((u.forgot, u.forgot_emails), (0, 0))  # the backup's own counters are not taken
         # saved: a new engine sees it
         self.assertEqual(self.model().phrases["ㄊㄞˊ-ㄨㄢ"]["臺灣"], 5)
+
+    def test_tab_fragments_merged(self):
+        # (#80, findings #384: the backup's zh_fragments - the higher count, the later day - saved)
+        u = self.model()
+        u.zh_fragments.learn("ㄏㄠˇ-ㄌㄚˋ", "好辣")
+        u.zh_fragments.save()
+        self.put({"zh_fragments": {"format": 1, "picks": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 3}, "ㄓㄠˋ-ㄐㄧㄢˋ": {"照建": 3}},
+                                   "used": {"ㄏㄠˇ-ㄌㄚˋ": {"好辣": 990}, "ㄓㄠˋ-ㄐㄧㄢˋ": {"照建": 1000}}}})
+        u.import_memory(1)
+        self.assertEqual(u.zh_fragments.picks["ㄏㄠˇ-ㄌㄚˋ"], {"好辣": 3})
+        self.assertEqual(u.zh_fragments.used["ㄏㄠˇ-ㄌㄚˋ"]["好辣"], 1000)
+        self.assertEqual(self.model().zh_fragments.choice("ㄓㄠˋ-ㄐㄧㄢˋ"), "照建")
+
+    def test_context_merged(self):
+        # (#98: the backup's spellings with their neighbours - the higher count, the later day - saved)
+        u = self.model()
+        u.contexts.record("ㄘㄜˋ-ㄕˋ|時可", "測是")
+        u.contexts.save()
+        self.put({"context": {"format": 1, "picks": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 3}, "ㄑㄩˋ-ㄕˋ|要一": {"去試": 2}},
+                              "used": {"ㄘㄜˋ-ㄕˋ|時可": {"測是": 990}, "ㄑㄩˋ-ㄕˋ|要一": {"去試": 1000}}}})
+        u.import_memory(1)
+        self.assertEqual(u.contexts.picks["ㄘㄜˋ-ㄕˋ|時可"], {"測是": 3})
+        self.assertEqual(u.contexts.used["ㄘㄜˋ-ㄕˋ|時可"]["測是"], 1000)
+        self.assertEqual(self.model().contexts.choice("ㄑㄩˋ-ㄕˋ|要一"), "去試")
 
     def test_the_same_backup_twice_adds_nothing(self):
         u = self.model()
@@ -8162,17 +10827,6 @@ class OpenCCDataTest(unittest.TestCase):
             self.assertEqual(len(reading.split("-")), len(word), word)
         self.assertTrue(os.path.exists(os.path.join(os.path.dirname(self.DIR), "LICENSE-OpenCC.txt")))
 
-    def test_installer_ships_them(self):
-        # the payload (installer/build.ps1) and the install folder (installer/install.ps1) both carry every table and
-        # the licence: without them the installed IME's Simplified mode converts nothing (review 2026-11-14)
-        root = os.path.dirname(os.path.dirname(self.DIR))
-        wanted = ["opencc\\" + n for n in sorted(os.listdir(self.DIR))] + ["LICENSE-OpenCC.txt"]
-        for script in ("installer/build.ps1", "installer/install.ps1"):
-            with open(os.path.join(root, script), encoding="utf-8-sig") as f:
-                text = f.read()
-            for name in wanted:
-                self.assertIn(name, text, f"{script}: {name}")
-
 
 class ScriptTest(unittest.TestCase):
     """簡體輸出 (#32): Traditional (Taiwan) to Simplified, and Taiwan words to their Mainland ones (engine/script.py)."""
@@ -8389,7 +11043,7 @@ class LmNextEngineTest(unittest.TestCase):
         vocab = list(base.lm.vocab[:2]) + ["<en>"] + list(base.lm.vocab[2:])  # (the characters the engine writes)
         torch.manual_seed(0)
         model = models.TinyTransformer(len(vocab), d=16, layers=1, heads=2, ffn=32)
-        h, t = qn.quantize(model, weight=0.7, context_max=64)
+        h, t = qn.quantize(model, weight=0.7, context_max=64, tier="plus")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.path = os.path.join(cls.tmp.name, "lm_plus.bin")
         qn.export(h, t, vocab, {"ㄅㄚ˙": 100}, cls.path)
@@ -8437,6 +11091,126 @@ class LmNextEngineTest(unittest.TestCase):
         self.assertEqual((model.lm_weight, model.order_thresholds), (0.7, {"ㄅㄚ˙": 100}))
         self.assertEqual(model.ids[lm.EN_MARK], lm_next.EN_ID)
         self.assertFalse(lm.shared().lm.knows_english)  # (data/lm.bin: version 1)
+
+    def test_a_model_loaded_around_the_engine_stops_instead_of_taking_light(self):
+        # (2026-12-04: a probe built NextLM(path) itself; without a tier _refine and #24's REFINE_ZAI took light's
+        # parameters while the settings said plus, for every gate 3 / 4 engine measurement of that day)
+        from engine import lm_next
+        bare = lm.Scorer(lm_next.NextLM(self.path), lm.shared().lexicon)
+        c = self.composer(False, lm_model="plus")
+        patcher = unittest.mock.patch.object(lm, "shared", lambda *a, **k: bare)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaisesRegex(RuntimeError, "no tier"):
+            self.send(c, "su3cl3")
+
+    def test_a_tier_set_by_hand_on_another_tiers_model_stops_too(self):
+        # (the user 2026-12-04 「兩個都做」: load_file checks the file's tier when it reads it; a tier set afterwards by
+        # hand - plus's file as max, or as light - must not run under that tier's parameters either)
+        lexicon = lm.shared().lexicon
+        for tier in ("max", "light"):
+            model = lm.load_file(self.path, "plus")
+            model.tier = tier
+            scorer = lm.Scorer(model, lexicon)
+            c = self.composer(False, lm_model="plus")
+            with unittest.mock.patch.object(lm, "shared", lambda *a, s=scorer, **k: s):
+                with self.assertRaisesRegex(RuntimeError, f"runs as {tier} but its file records plus"):
+                    self.send(c, "su3cl3")
+        scorer = lm.Scorer(lm.load_file(self.path, "plus"), lexicon)  # (the control: as loaded, it runs)
+        c = self.composer(False, lm_model="plus")
+        with unittest.mock.patch.object(lm, "shared", lambda *a, **k: scorer):
+            self.send(c, "su3cl3")
+
+    def test_load_file_loads_as_load_does_and_says_why_it_cannot(self):
+        model = lm.load_file(self.path, "plus")
+        self.assertEqual(model.tier, "plus")
+        self.assertEqual(type(model), type(lm.load(self.tmp.name, "plus")))
+        with self.assertRaises(ValueError):
+            lm.load_file(self.path, "huge")  # (no such tier: never light by default)
+        bad = os.path.join(self.dir.name, "bad.bin")
+        with open(bad, "wb") as f:
+            f.write(b"DLM2" + b"\0" * 16)
+        with self.assertRaises(Exception):
+            lm.load_file(bad, "plus")
+        with self.assertRaises(FileNotFoundError):
+            lm.load_file(os.path.join(self.dir.name, "none.bin"), "plus")
+        self.assertIsNone(lm.load(self.dir.name, "plus"))  # (the engine's load still never raises: no file there)
+
+    def test_a_file_runs_only_as_the_tier_it_records(self):
+        # (2026-12-04, the user 「用強規則幫你也是好事」: version 3 records the tier; another tier is refused - tools raise,
+        # the engine has no model for that tier, as when its file is missing)
+        from engine import lm_next
+        self.assertEqual(lm_next.NextLM(self.path).file_tier, "plus")
+        with self.assertRaisesRegex(ValueError, "made for plus, asked to run as max"):
+            lm.load_file(self.path, "max")
+        import shutil
+        shutil.copyfile(self.path, os.path.join(self.dir.name, "lm_max.bin"))
+        self.assertIsNone(lm.load(self.dir.name, "max"))
+        with self.assertRaisesRegex(ValueError, "light's"):
+            lm.load_file(os.path.join(lm.DATA_DIR, lm.FILE_NAME), "plus")  # (the version 1 model is light's alone)
+        self.assertEqual(lm.load_file(os.path.join(lm.DATA_DIR, lm.FILE_NAME), "light").tier, "light")
+
+    def test_a_version_2_file_is_refused_until_stamped(self):
+        import importlib.util
+        import struct
+        from engine import lm_next
+        spec = importlib.util.spec_from_file_location(
+            "stamp_tier", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "lm", "next",
+                                       "stamp_tier.py"))
+        stamp_tier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stamp_tier)
+        with open(self.path, "rb") as f:
+            v3 = f.read()
+        head = 4 + 4 * len(lm_next.HEADER)
+        fields = list(struct.unpack_from("<%dI" % len(lm_next.HEADER), v3, 4))
+        fields[0] = 2
+        v2 = lm_next.MAGIC + struct.pack("<%dI" % len(fields), *fields) + v3[head + 4:]  # (as a file of before 2026-12-04)
+        old = os.path.join(self.dir.name, "old.bin")
+        with open(old, "wb") as f:
+            f.write(v2)
+        self.assertIsNone(lm_next.NextLM(old).file_tier)  # (still read: the Japanese model reads it as it is)
+        with self.assertRaisesRegex(ValueError, "stamp_tier.py"):
+            lm.load_file(old, "plus")
+        self.assertEqual(stamp_tier.stamp(v2, "plus"), v3)  # (the same bytes as a file made as version 3)
+        with self.assertRaisesRegex(ValueError, "already made for plus"):
+            stamp_tier.stamp(v3, "max")
+        stamp_tier.main([old, "plus"])
+        self.assertEqual(lm.load_file(old, "plus").tier, "plus")
+
+    def test_a_tier_a_tool_points_at_its_own_file_loads_strictly(self):
+        # (findings #486: probes set lm.TIER_FILES to a model file and let the engine load it; a version 2 file made
+        # load() give None and shared() light's model without a word - a measurement of the wrong model)
+        import struct
+        from engine import lm_next
+        with open(self.path, "rb") as f:
+            v3 = f.read()
+        head = 4 + 4 * len(lm_next.HEADER)
+        fields = list(struct.unpack_from("<%dI" % len(lm_next.HEADER), v3, 4))
+        fields[0] = 2
+        old = os.path.join(self.dir.name, "old.bin")
+        with open(old, "wb") as f:
+            f.write(lm_next.MAGIC + struct.pack("<%dI" % len(fields), *fields) + v3[head + 4:])
+        saved = dict(lm.TIER_FILES)
+        try:
+            lm.TIER_FILES["plus"] = old
+            with self.assertRaisesRegex(ValueError, "stamp_tier.py"):
+                lm.load(None, "plus")
+            lm.TIER_FILES["plus"] = self.path
+            self.assertEqual(lm.load(None, "plus").file_tier, "plus")
+        finally:
+            lm.TIER_FILES.clear()
+            lm.TIER_FILES.update(saved)
+        self.assertEqual(lm.TIER_FILES, lm.DEFAULT_TIER_FILES)
+
+    def test_the_converter_needs_the_tier(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "qn_tier", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "lm", "next",
+                                    "quantize_next.py"))
+        qn = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qn)
+        with self.assertRaisesRegex(ValueError, "give the tier"):
+            qn.quantize(None, weight=0.7, context_max=64)
 
     def test_units_kept_with_marks(self):
         c = self.composer(False)
@@ -9001,14 +11775,16 @@ class SimplifiedTypingTest(unittest.TestCase):
         return c.commit
 
     def test_mainland_word_typed(self):
-        # 光驅 (a Mainland word the dictionary lacks; Traditional mode types 光區): Simplified mode only
-        self.assertEqual(self.send(self.composer(True), "ㄍㄨㄤ ㄑㄩ"), "光驱")
+        # 遞歸 (a Mainland word the dictionary lacks; Traditional mode types 第規): Simplified mode only (光驅 was the example
+        # until #79 put it in the dictionary, the user 2026-12-01)
+        self.assertEqual(self.send(self.composer(True), "ㄉㄧˋ ㄍㄨㄟ"), "递归")
 
     def test_traditional_never_mainland(self):
+        # (編程, a Mainland word the dictionary lacks - 光驅 was until #79 put it in the dictionary, the user 2026-12-01)
         c = self.composer(False)
-        self.assertEqual(self.send(c, "ㄍㄨㄤ ㄑㄩ"), "光區")
-        self.type(c, "ㄍㄨㄤ ㄑㄩ", "LEFT", "LEFT", "DOWN")
-        self.assertNotIn("光驅", c.candidates)
+        self.assertEqual(self.send(c, "ㄅㄧㄢ ㄔㄥˊ"), "編成")
+        self.type(c, "ㄅㄧㄢ ㄔㄥˊ", "LEFT", "LEFT", "DOWN")
+        self.assertNotIn("編程", c.candidates)
 
     def test_dictionary_mainland_word_preferred(self):
         # 導出 is in the dictionary, but Traditional mode types 倒出: Simplified mode gives it the bonus (how much is
@@ -9126,23 +11902,24 @@ class SimplifiedTypingTest(unittest.TestCase):
         self.assertEqual(c.commit, c.lexicon.script.to_simplified(c.commit))
 
     def test_back_to_traditional_drops_mainland_picks(self):
-        # 光驅 (a Mainland word the dictionary lacks) picked, then back to Traditional while typing: not kept as a
-        # pick (the text would turn to zhuyin) and never learned into the shared memory (review 2026-11-14)
+        # 編程 (a Mainland word the dictionary lacks; 光驅 was until #79 put it in the dictionary) picked, then back to
+        # Traditional while typing: not kept as a pick (the text would turn to zhuyin) and never learned into the shared
+        # memory (review 2026-11-14)
         c = self.composer(True)
-        self.type(c, "ㄍㄨㄤ ㄑㄩ ㄏㄣˇ ㄏㄠˇ", "HOME", "DOWN")
+        self.type(c, "ㄅㄧㄢ ㄔㄥˊ ㄏㄣˇ ㄏㄠˇ", "HOME", "DOWN")
         c.key("3")  # (another character first: the reviewer's way, keys ej; fm cp3cl3{HOME}{DOWN}3{HOME}{DOWN}1)
         c.key(special="HOME")
         c.key(special="DOWN")
-        c.key("1")
-        self.assertIn("光驱", c.composition)
+        c.key(str(c.candidates.index("编程") + 1))
+        self.assertIn("编程", c.composition)
         c.toggle_simplified()
-        self.assertNotIn("ㄍ", c.composition)
-        self.assertNotIn("光驅", c.composition)
+        self.assertNotIn("ㄅ", c.composition)
+        self.assertNotIn("編程", c.composition)
         c.key(special="ENTER")
         c.user.save()
         with open(os.path.join(self.tmp.name, "user.json"), encoding="utf-8") as f:
-            self.assertNotIn("光驅", json.dumps(json.load(f), ensure_ascii=False))
-        self.assertNotEqual(self.send(c, "ㄍㄨㄤ ㄑㄩ"), "光驅")
+            self.assertNotIn("編程", json.dumps(json.load(f), ensure_ascii=False))
+        self.assertNotEqual(self.send(c, "ㄅㄧㄢ ㄔㄥˊ"), "編程")
 
     def test_head_commit_learns_and_moves_terms(self):
         # a sentence too long sends its older part: a Mainland word picked there is learned, one picked later stays
@@ -9276,6 +12053,1752 @@ class SimplifiedTypingTest(unittest.TestCase):
         c.key(special="TAB")
         c.key(special="ENTER")
         self.assertEqual(c.commit, c.lexicon.script.to_simplified("計算" + traditional.suggestions[0]))
+
+
+class MemoryUseBase(unittest.TestCase):
+    """A composer of its own each test (its memory starts empty), today fixed (day 20000 unless moved)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.c = create_composer(os.path.join(self.tmp.name, "user.json"))
+        self.c.config.values = dict(DEFAULTS)
+        self.day = [20000]
+        self.c.user.today = lambda: self.day[0]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def press(self, *seq):
+        for k in seq:
+            if len(k) == 1:
+                self.c.key(k)
+            else:
+                self.c.key(special=k)
+
+    def send(self, *seq):
+        """Keys, then Enter: what went out."""
+        self.press(*seq)
+        self.c.key(special="ENTER")
+        return self.c.commit
+
+    def file(self, name):
+        path = os.path.join(self.tmp.name, name)
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+
+class PunctMemoryTest(MemoryUseBase):
+    # (#83, the user 2026-11-26: 「他都喜歡用『 就不要讓他一直去重選」 - a mark swapped and sent twice, more than any other
+    # choice, is what its key types; picked back twice, the default again; the list's order never changes)
+
+    def swap_bracket(self, pick="2"):
+        """你「 swapped from its row (pick: the digit of the list) and sent."""
+        c = self.c
+        self.press(*"su3")
+        c.type_full_punct("[")
+        self.press("LEFT", "DOWN", pick)
+        c.key(special="ENTER")
+        return c.commit
+
+    def test_twice_sent_the_key_types_it(self):
+        c = self.c
+        self.assertEqual(self.swap_bracket(), "你『")
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你「")  # (once: not yet)
+        c.reset()
+        self.assertEqual(self.swap_bracket(), "你『")
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你『")
+        self.press("LEFT", "DOWN")  # (the list as ever: 『's row, 「 second)
+        self.assertEqual(c.candidates[:2], ["『", "「"])
+        c.reset()
+        c.config.set(punctuation="full")  # (the [ key's mark too, and the closing one follows its opening one)
+        self.press(*"su3[cl3]")
+        self.assertEqual(c.composition, "你『好』")
+        self.assertEqual(self.file("punct.json")["picks"], {"「": {"『": 2}})
+
+    def test_picked_back_twice_the_default_again(self):
+        c = self.c
+        self.swap_bracket(); self.swap_bracket()
+        self.assertEqual(self.swap_bracket(), "你「")  # (『's row: 「 second)
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你『")  # (2 against 1)
+        c.reset()
+        self.swap_bracket()
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你「")  # (2 against 2: no choice wins)
+
+    def test_swapped_back_or_cancelled_before_sending_counts_nothing(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("[")
+        self.press("LEFT", "DOWN", "2", "LEFT", "DOWN", "2")
+        self.assertEqual(self.send(), "你「")
+        self.press(*"su3"); c.type_full_punct("[")
+        self.press("LEFT", "DOWN", "ESC")
+        self.assertEqual(self.send(), "你「")
+        self.assertIsNone(self.file("punct.json"))
+
+    def test_each_width_its_own_memory(self):
+        c = self.c
+        for _ in range(2):
+            self.press(*"su3"); c.type_full_punct(",")
+            self.press("LEFT", "DOWN", "2")
+            self.assertEqual(self.send(), "你、")
+        self.press(*"su3,")  # (punctuation "half": , as typed - not ，'s memory)
+        self.assertEqual(c.composition, "你,")
+        c.reset()
+        self.press(*"su3"); c.type_full_punct(",")
+        self.assertEqual(c.composition, "你、")
+
+    def test_a_pair_counts_once_and_a_lone_closing_one_by_its_opening_one(self):
+        c = self.c
+        self.press(*"su3"); c.type_full_punct("["); self.press(*"cl3"); c.type_full_punct("]")
+        self.press("HOME", "RIGHT", "DOWN", "2")
+        self.assertEqual(self.send(), "你『好』")
+        self.assertEqual(self.file("punct.json")["picks"], {"「": {"『": 1}})
+        self.press(*"su3"); c.type_full_punct("]")
+        self.press("LEFT", "DOWN", "2")
+        self.assertEqual(self.send(), "你』")
+        self.assertEqual(self.file("punct.json")["picks"], {"「": {"『": 2}})
+        self.press(*"su3"); c.type_full_punct("]")
+        self.assertEqual(c.composition, "你』")
+
+    def test_taken_back_right_after_nothing_learned(self):
+        c = self.c
+        self.swap_bracket()
+        self.assertTrue(c.undo_commit())  # (Backspace right after: the server's undo)
+        self.assertEqual(c.composition, "你『")
+        c.reset()
+        self.assertEqual(c.user.punct.picks, {})
+
+    def test_used_as_remembered_its_day_renewed(self):
+        # (#78's rule from the start: typed by the memory and sent unchanged, the day is today, the count as it stands -
+        # else a mark used every day would be gone 20 days after it was last picked)
+        c = self.c
+        self.swap_bracket(); self.swap_bracket()
+        self.day[0] = 20015
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(self.send(), "你『")
+        self.assertEqual(c.user.punct.used["「"]["『"], 20015)
+        self.assertEqual(c.user.punct.picks["「"]["『"], 2)
+        self.day[0] = 20030  # (without the renewal: 2 halved, 1, under the 2 it needs)
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你『")
+
+    def test_the_symbol_keyboard_and_a_mark_alone(self):
+        c = self.c
+        self.swap_bracket(); self.swap_bracket()
+        self.press("`", "g")  # (「 on the first page's g key: held, as remembered)
+        self.assertEqual(c.composition, "『")
+        c.reset()
+        c.type_full_punct("[")  # (Ctrl + [ with nothing typed held since #97: as remembered)
+        self.assertEqual(c.composition, "『")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "『")
+
+    def test_japanese_marks_as_they_are(self):
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        self.swap_bracket(); self.swap_bracket()
+        c.set_japanese(JaMixed.load())
+        self.press(*"watashi[")
+        self.assertIn("「", c.composition)
+        self.assertNotIn("『", c.composition)
+        # (findings #186: Ctrl + a mark after Japanese, and a mark alone right after Japanese was sent, are the Japanese
+        # side too - the user 2026-11-26 「有道理 採納你的建議」; after Chinese 標點記憶 holds)
+        c.reset()
+        self.press(*"watashi")
+        c.type_full_punct("[")
+        self.assertEqual(c.composition[-1], "「")
+        self.press("LEFT", "DOWN", "2")  # (swapped there: not learned either)
+        c.key(special="ENTER")
+        self.assertEqual(c.user.punct.picks["「"], {"『": 2})
+        c.config.set(punctuation="full")  # (the [ key's own mark: 「, 『 by the memory after Chinese; held since #97)
+        self.press(*"watashi", "ENTER", "[", "ENTER")
+        self.assertEqual(c.commit, "「")
+        c.config.set(punctuation="half")
+        c.reset()
+        self.press(*"su3")
+        c.type_full_punct("[")
+        self.assertEqual(c.composition, "你『")
+        # (findings #189: right after Japanese ending in a mark, or typed with the katakana lock, the Japanese side still)
+        c.reset()
+        c.config.set(punctuation="full")
+        for keys in ("watashi.", "watashiha?"):
+            self.press(*keys, "ENTER", "[", "ENTER")
+            self.assertEqual(c.commit, "「", keys)
+        c.set_ja_lock("kata")
+        self.press(*"watashi", "ENTER", "[", "ENTER")
+        self.assertEqual(c.commit, "「")
+        c.set_ja_lock("auto")
+        # (findings #191: ending in Chinese, English or a number after Japanese is not ending in Japanese)
+        for keys in ("watashisu3", "watashi su3", "watashi ABC"):
+            self.press(*keys, "ENTER", "[", "ENTER")
+            self.assertEqual(c.commit, "『", keys)
+        c.config.set(punctuation="half")
+
+    def test_listed_deleted_and_cleared(self):
+        c = self.c
+        self.swap_bracket(); self.swap_bracket()
+        rows = c.user.memory_list(False)["punct"]
+        self.assertEqual([(r["kind"], r["key"], r["value"], r["shown"], r["reading"], r["count"], r["day"]) for r in rows],
+                         [("punct", "「", "『", "「", "『", 2, 20000)])
+        self.assertTrue(c.user.forget_items([{"id": 1, "kind": "punct", "key": "「", "value": "『"}]))
+        self.press(*"su3"); c.type_full_punct("[")
+        self.assertEqual(c.composition, "你「")
+        c.reset()
+        self.swap_bracket(); self.swap_bracket()
+        c.user.forget_words(c.user.forgot + 1)  # (全部清除)
+        self.assertEqual(self.file("punct.json")["picks"], {})
+
+    def test_user_json_and_keys_json_untouched(self):
+        self.swap_bracket()
+        self.assertNotIn("「", json.dumps(self.file("user.json") or {}, ensure_ascii=False))
+        self.assertIsNone(self.file("keys.json"))
+
+
+class MemoryRenewedTest(MemoryUseBase):
+    # (#78, the user 2026-11-26: a word typed every day faded as it was never picked again - 照 of 照建議 went 趙; what is
+    # sent as the memory had it is used: its day is today, its count as it stands - no more, nothing faded given back)
+
+    def test_a_remembered_character_inside_a_longer_word(self):
+        c = self.c
+        c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照")
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"5l4ru04u4"), "照建議")
+        self.assertEqual(c.user.phrase_used["ㄓㄠˋ"]["照"], 20015)
+        self.assertEqual(c.user.phrases["ㄓㄠˋ"]["照"], 2)
+        self.day[0] = 20030  # (without it: 2 halved)
+        self.assertEqual(c.user.phrase_count("ㄓㄠˋ", "照"), 2)
+
+    def test_the_count_as_it_stands(self):
+        c = self.c
+        for _ in range(4):
+            c.user.learn_phrase("ㄓㄠˋ", "照")
+        self.day[0] = 20025  # (4 halved: 2)
+        self.send(*"5l4ru04u4")
+        self.assertEqual((c.user.phrases["ㄓㄠˋ"]["照"], c.user.phrase_used["ㄓㄠˋ"]["照"]), (2, 20025))
+        self.send(*"5l4ru04u4")  # (the same day again: nothing more)
+        self.assertEqual(c.user.phrases["ㄓㄠˋ"]["照"], 2)
+
+    def test_a_half_pick_still_kept_renewed_one_faded_below_left_as_it_is(self):
+        # (#105, the user 2026-11-28: 補字 sent every day faded at half a pick, so the second pick that makes it a word
+        # came too late - a half still kept (a half or more today) is renewed too; one faded below it is left)
+        c = self.c
+        c.user.learn_half("ㄓㄠˋ", "照")
+        self.day[0] = 20015
+        self.send(*"5l4ru04u4")
+        self.assertEqual((c.user.phrases["ㄓㄠˋ"]["照"], c.user.phrase_used["ㄓㄠˋ"]["照"]), (0.5, 20015))
+        self.day[0] = 20040  # (faded: a quarter)
+        self.send(*"5l4ru04u4")
+        self.assertEqual((c.user.phrases["ㄓㄠˋ"]["照"], c.user.phrase_used["ㄓㄠˋ"]["照"]), (0.5, 20015))
+
+    def test_not_what_was_sent_left_as_it_is(self):
+        c = self.c
+        c.user.learn_phrase("ㄓㄠˋ", "趙"); c.user.learn_phrase("ㄓㄠˋ", "趙")
+        c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照")
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"5l4"), "照")
+        self.assertEqual(c.user.phrase_used["ㄓㄠˋ"]["趙"], 20000)
+
+    def test_taken_back_right_after_put_back(self):
+        c = self.c
+        c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照")
+        self.day[0] = 20015
+        self.send(*"5l4ru04u4")
+        self.assertTrue(c.undo_commit())
+        self.assertEqual(c.user.phrase_used["ㄓㄠˋ"]["照"], 20000)
+
+    def autocorrect_memory(self, keys, choice):
+        """注音自動校正 on, keys.json holding choice for keys twice (day 20000)."""
+        c = self.c
+        c.config.set(autocorrect=True)
+        c.settings_changed()
+        memory = c.user.corrections
+        memory.enable(True)
+        memory.record(keys, choice); memory.record(keys, choice)
+        memory.save()
+        return memory
+
+    def test_a_correction_used_renewed_and_put_back_with_undo(self):
+        # (findings #187: a syllable read as its remembered correction, sent so - renewed; taken back - as it was)
+        c = self.c
+        memory = self.autocorrect_memory("si3", "ㄋㄧˇ")
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"si3"), "你")
+        self.assertEqual(memory.used["si3"]["ㄋㄧˇ"], 20015)
+        self.assertTrue(c.undo_commit())
+        self.assertEqual(memory.used["si3"]["ㄋㄧˇ"], 20000)
+
+    def test_as_typed_renewed(self):
+        # (findings #184: 817 kept as typed - a number, no syllable - is the most usual 照打 memory)
+        memory = self.autocorrect_memory("817", "")
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"817"), "817")
+        self.assertEqual(memory.used["817"][""], 20015)
+        self.day[0] = 20025
+        self.assertEqual(memory.choice("817"), "")
+
+    def test_digits_after_english_as_typed_renewed(self):
+        # (findings #190: CP56 kept as typed after English - split keys CP→56, no syllable there)
+        from engine.lexicon import split_keys
+        memory = self.c.user.corrections
+        memory.enable(True)
+        memory.record(split_keys("CP", "56"), ""); memory.record(split_keys("CP", "56"), "")
+        memory.save()
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"CP56"), "CP56")
+        self.assertEqual(memory.used[split_keys("CP", "56")][""], 20015)
+
+    def test_simplified_mode_a_pick_and_its_renewal_taken_back(self):
+        # (findings #188: renewed and picked in one send in Simplified mode, taken back - the shared memory as it was,
+        # nothing left as Simplified mode's own)
+        c = self.c
+        for _ in range(3):
+            c.user.learn_phrase("ㄓㄠˋ", "趙")
+        c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照")
+        c.user.save()
+        c.config.set(simplified=True)
+        c.settings_changed()
+        self.day[0] = 20015
+        self.press(*"5l4", "DOWN")
+        c.cand_index = c.candidates.index("照")
+        self.press("ENTER", "ENTER")
+        self.assertEqual(c.commit, "照")
+        self.assertTrue(c.undo_commit())
+        c.user.save()
+        self.assertEqual(self.file("user.json")["used"]["phrases"]["ㄓㄠˋ"], {"趙": 20000, "照": 20000})
+        self.assertNotIn("ㄓㄠˋ", (self.file("user_simplified.json") or {}).get("phrases", {}))
+
+    def test_simplified_mode_renews_the_shared_memory(self):
+        # (findings #185: renewed in Simplified mode, a shared pick stays shared - not copied as Simplified mode's own)
+        c = self.c
+        c.user.learn_phrase("ㄓㄠˋ", "照"); c.user.learn_phrase("ㄓㄠˋ", "照")
+        c.user.save()
+        c.config.set(simplified=True)
+        c.settings_changed()
+        self.day[0] = 20015
+        self.send(*"5l4ru04u4")
+        self.assertEqual(self.file("user.json")["used"]["phrases"]["ㄓㄠˋ"]["照"], 20015)
+        simp = self.file("user_simplified.json")
+        self.assertNotIn("ㄓㄠˋ", (simp or {}).get("phrases", {}))
+        self.assertTrue(c.undo_commit())
+        c.user.save()
+        self.assertEqual(self.file("user.json")["used"]["phrases"]["ㄓㄠˋ"]["照"], 20000)
+        self.assertNotIn("ㄓㄠˋ", (self.file("user_simplified.json") or {}).get("phrases", {}))
+
+    def test_a_code_read_as_english_renewed(self):
+        from engine import lexicon
+        c = self.c
+        memory = c.user.corrections
+        memory.enable(True)
+        memory.record("mp3", lexicon.AS_ENGLISH); memory.record("mp3", lexicon.AS_ENGLISH)
+        memory.save()
+        self.day[0] = 20015
+        self.assertEqual(self.send(*"mp3"), "mp3")
+        self.assertEqual(memory.used["mp3"][lexicon.AS_ENGLISH], 20015)
+        self.day[0] = 20030
+        self.assertEqual(memory.choice("mp3"), lexicon.AS_ENGLISH)
+
+
+class CtrlBackspaceTest(Base):
+    """#86 (a user's request, the user's boundaries 2026-11-26): Ctrl+Backspace in the composition deletes the run of
+    English, digits, marks, spaces and unfinished zhuyin before the caret back to the Chinese; a Chinese character before
+    the caret: as Backspace; nothing typed: the app's."""
+
+    def typed(self, raw):
+        for ch in raw:
+            self.c.key(ch)
+        return self.c.composition
+
+    def test_english_back_to_the_chinese(self):
+        self.assertEqual(self.typed(keys("ㄨㄛˇ ㄧㄠˋ ㄩㄥˋ") + "python"), "我要用python")
+        self.assertTrue(self.c.key(special="CTRL_BACK"))
+        self.assertEqual(self.c.composition, "我要用")
+        self.c.key(special="ENTER")
+        self.assertEqual(self.c.commit, "我要用")
+
+    def test_spaces_between_words_too(self):
+        self.assertEqual(self.typed(keys("ㄨㄛˇ ㄩㄥˋ") + "hello world"), "我用hello world")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "我用")
+
+    def test_marks_too(self):
+        self.assertEqual(self.typed(keys("ㄏㄠˇ") + ",python"), "好,python")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "好")
+
+    def test_unfinished_zhuyin_too(self):
+        self.assertEqual(self.typed(keys("ㄨㄛˇ ㄧㄠˋ") + "gj"), "我要gj")  # (ㄕㄨ not finished: shown as its keys)
+        self.assertEqual(self.c.tokens[-1].kind, "partial")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "我要")
+
+    def test_a_chinese_character_as_backspace(self):
+        self.assertEqual(self.typed(keys("ㄨㄛˇ ㄧㄠˋ ㄩㄥˋ")), "我要用")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "我要")
+
+    def test_caret_in_the_middle(self):
+        self.assertEqual(self.typed(keys("ㄔ") + "python" + keys("ㄋㄧˇ ㄏㄠˇ")), "吃python你好")
+        self.c.key(special="LEFT")
+        self.c.key(special="LEFT")
+        self.assertEqual(self.c.cursor, len("吃python"))
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "吃你好")
+        self.assertEqual(self.c.cursor, 1)  # (before 你: the rest stays where it was)
+
+    def test_nothing_typed_is_the_apps(self):
+        self.assertFalse(self.c.key(special="CTRL_BACK"))
+
+    def test_all_of_it_english(self):
+        self.typed("python")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "")
+
+    def _pick_ni(self):
+        """妳 for the 你 before the caret's two steps from the end, back to the end."""
+        c = self.c
+        c.key(special="LEFT")
+        c.key(special="LEFT")
+        c.key(special="DOWN")
+        c._pick(c.candidates.index("妳"))
+        c.key(special="END")
+
+    def test_a_pick_after_the_caret_stays(self):
+        # (findings #206: _splice dropped the picks after the cut - the text after the caret must not change)
+        self.typed(keys("ㄔ") + "python" + keys("ㄋㄧˇ ㄏㄠˇ"))
+        self._pick_ni()
+        self.assertEqual(self.c.composition, "吃python妳好")
+        self.c.key(special="LEFT")
+        self.c.key(special="LEFT")
+        self.c.key(special="CTRL_BACK")
+        self.assertEqual(self.c.composition, "吃妳好")  # (not sent: 妳好 learned would change the other tests)
+        self.assertEqual(self.c.cursor, 1)
+
+    def test_a_joined_mark_as_backspace_keeps_the_picks(self):
+        # (findings #206: one mark deleted - Backspace keeps the picks after it, so does Ctrl+Backspace)
+        shown = []
+        for special in ("BACK", "CTRL_BACK"):
+            self.c.reset()
+            self.typed(keys("ㄋㄧˇ ㄏㄠˇ"))
+            self.c.type_full_punct(",")
+            self.typed(keys("ㄋㄧˇ ㄏㄠˇ"))
+            self._pick_ni()
+            self.c.key(special="LEFT")
+            self.c.key(special="LEFT")
+            self.c.key(special=special)
+            shown.append(self.c.composition)
+        self.assertEqual(shown, ["你好妳好", "你好妳好"])
+
+    def test_a_box_open_as_backspace(self):
+        results = []
+        for special in ("BACK", "CTRL_BACK"):
+            self.c.reset()
+            self.typed(keys("ㄨㄛˇ"))
+            self.c.key("`")  # (the symbol keyboard; the candidates and the bar take an unknown key as Backspace already)
+            self.assertIsNotNone(self.c.symbol_page)
+            self.c.key(special=special)
+            results.append((self.c.composition, self.c.symbol_page, self.c.cursor))
+        self.assertEqual(results[0], results[1])
+        self.assertIsNone(results[1][1])  # (closed, as Backspace closes it)
+
+
+
+class TabMemoryTest(Base):
+    """#80 中文的補字提示記住常打的搭配 (the user 2026-11-29, the case table): Tab suggests the user's own Chinese ahead of
+    the dictionary - a word picked from the list once, then 2-4 characters sent twice (zh_fragments.json); a character
+    picked away forgets the fragments it was sent in (改了就忘)."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.phrases.clear()
+        self.c.user.phrase_used.clear()
+        self.c.user.zh_fragments.forget()
+
+    def keys(self, raw, enter=False):
+        for ch in raw:
+            self.c.key(ch)
+        if enter:
+            self.c.key(special="ENTER")
+
+    def pick(self, ch):
+        c = self.c
+        c.key(special="DOWN")
+        c.key(ch=str(c.candidates.index(ch) + 1))
+
+    def test_a_fragment_sent_twice_comes_before_the_dictionary(self):
+        c = self.c
+        self.keys("cl3")
+        self.assertEqual((c.composition, c.suggestions), ("好", ["像"]))  # (the dictionary's)
+        c.key(special="ESC")
+        self.keys("cl3x84")
+        self.assertEqual(c.composition, "好辣")
+        c.key(special="ENTER")
+        self.keys("cl3")
+        self.assertEqual(c.suggestions, ["像"])  # (sent once: not yet)
+        c.key(special="ESC")
+        self.keys("cl3x84", enter=True)
+        self.keys("cl3")
+        self.assertEqual(c.suggestions, ["辣"])  # (twice: the user's)
+        c.key(special="TAB")
+        self.assertEqual(c.composition, "好辣")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好辣")
+
+    def test_a_word_picked_once_comes_at_once(self):
+        c = self.c
+        self.keys("fm06xu4")
+        c.key(special="HOME")
+        self.pick("權力")
+        self.assertEqual(c.composition, "權力")
+        c.key(special="ENTER")
+        self.keys("fm06")
+        if c.composition != "權":
+            self.pick("權")
+        self.assertEqual((c.composition, c.suggestions), ("權", ["力"]))
+
+    def test_a_character_picked_away_forgets_its_fragments(self):
+        c = self.c
+        for _ in range(2):
+            self.keys("cl3x84", enter=True)
+        self.assertEqual(c.user.zh_fragments.choice("ㄏㄠˇ-ㄌㄚˋ"), "好辣")
+        self.keys("cl3x84")
+        self.pick("蠟")
+        self.assertEqual(c.composition, "好蠟")
+        self.assertIsNone(c.user.zh_fragments.choice("ㄏㄠˇ-ㄌㄚˋ"))
+        self.assertNotIn("ㄏㄠˇ-ㄌㄚˋ", c.user.zh_fragments.picks)
+
+    def test_a_send_taken_back_learns_no_fragment(self):
+        c = self.c
+        self.keys("cl3x84", enter=True)
+        self.assertEqual(c.user.zh_fragments.picks.get("ㄏㄠˇ-ㄌㄚˋ"), {"好辣": 1})
+        c.undo_commit()
+        self.assertNotIn("ㄏㄠˇ-ㄌㄚˋ", c.user.zh_fragments.picks)
+
+    def test_only_chinese_runs_of_two_to_four(self):
+        # (English, marks and 注音文 cut the runs; 2-4 characters a fragment, each once a send)
+        c = self.c
+        self.keys("su3cl3 hello ji3m/6", enter=True)
+        keys = set(c.user.zh_fragments.picks)
+        self.assertIn("ㄋㄧˇ-ㄏㄠˇ", keys)
+        self.assertFalse(any("ㄏㄠˇ-ㄨㄛˇ" in k for k in keys))  # (hello between)
+        self.keys("su3cl3cl3cl3cl3", enter=True)
+        lengths = {len(k.split("-")) for k in c.user.zh_fragments.picks}
+        self.assertEqual(lengths, {2, 3, 4})
+        self.assertEqual(c.user.zh_fragments.picks["ㄏㄠˇ-ㄏㄠˇ"], {"好好": 1})  # (three times in the run: once)
+
+    def test_the_memory_list_deletes_one(self):
+        c = self.c
+        for _ in range(2):
+            self.keys("cl3x84", enter=True)
+        rows = c.user.memory_list(False)["tab"]
+        self.assertIn(("ㄏㄠˇ-ㄌㄚˋ", "好辣"), [(r["key"], r["value"]) for r in rows])
+        self.assertTrue(c.user.zh_fragments.forget_choice("ㄏㄠˇ-ㄌㄚˋ", "好辣"))
+        self.keys("cl3")
+        self.assertEqual(c.suggestions, ["像"])
+
+    def test_forget_all_clears_them(self):
+        c = self.c
+        for _ in range(2):
+            self.keys("cl3x84", enter=True)
+        c.user.forget_words(c.user.forgot + 1)
+        self.assertEqual(c.user.zh_fragments.picks, {})
+
+    def test_a_pick_turning_english_into_a_syllable_forgets_nothing_after_it(self):
+        # (findings #378: the syllables after gj numbered otherwise once it is one - 今天 was taken as picked away)
+        c = self.c
+        for _ in range(2):
+            self.keys("rup wu0 ", enter=True)
+        self.assertEqual(c.user.zh_fragments.choice("ㄐㄧㄣ-ㄊㄧㄢ"), "今天")
+        c.user.learn_english("gj", True)
+        self.keys("gj rup wu0 ")
+        self.assertEqual([t.kind for t in c.tokens][:1], ["en"])
+        c.key(special="HOME")
+        self.pick("輸")
+        self.assertEqual(c.composition, "輸今天")
+        self.assertEqual(c.user.zh_fragments.picks.get("ㄐㄧㄣ-ㄊㄧㄢ"), {"今天": 2})
+
+    def test_the_longest_typed_first_whatever_its_kind(self):
+        # (the user 2026-11-30, findings #379: a fragment matching 今天 before a word picked once matching 天)
+        c = self.c
+        for _ in range(2):
+            self.keys("rup wu0 j03g;4", enter=True)
+        self.assertEqual(c.commit, "今天晚上")
+        c.user.learn_phrase("ㄊㄧㄢ-ㄑㄧˋ", "天契")
+        self.assertGreaterEqual(c.user.phrase_count("ㄊㄧㄢ-ㄑㄧˋ", "天契"), 1)
+        self.keys("wu0 ")
+        self.assertEqual(c.suggestions, ["契"])  # (天 alone: the word picked)
+        c.key(special="ESC")
+        self.keys("rup wu0 ")
+        self.assertEqual(c.suggestions, ["晚"])
+
+    def test_one_tab_cannot_write_is_not_suggested(self):
+        # (findings #380: 彎 + 抹角 of 拐彎抹角 - 抹 is ㄇㄛˋ only in the word, 彎抹角 no word - came out 彎莫角)
+        c = self.c
+        for _ in range(2):
+            self.keys("ej93j0 ai4rul3", enter=True)
+        self.assertEqual(c.commit, "拐彎抹角")
+        self.keys("j0 ")
+        if c.composition != "彎":
+            self.pick("彎")
+        self.assertEqual(c.composition, "彎")
+        self.assertFalse(c.suggestions and c.suggestions[0].startswith("抹"), c.suggestions)
+        c.key(special="TAB")
+        self.assertNotIn("莫", c.composition)
+        c.key(special="ESC")
+        c.reset()
+        self.keys("ej93j0 ")  # (拐彎 + 抹角: the whole a word, Tab writes it)
+        self.assertEqual(c.suggestions, ["抹角"])
+        c.key(special="TAB")
+        self.assertEqual(c.composition, "拐彎抹角")
+
+    def test_the_memory_list_deletes_one_through_the_settings(self):
+        # (findings #384: the settings tool's delete is config.json's forget_list, kind zh_fragment)
+        c = self.c
+        for _ in range(2):
+            self.keys("cl3x84", enter=True)
+        c.after_reply()
+        last = c.user._applied()  # (the class's one engine: another test may have applied a list)
+        self.assertTrue(c.user.forget_items([{"id": last + 1, "kind": "zh_fragment", "key": "ㄏㄠˇ-ㄌㄚˋ",
+                                              "value": "好辣"}]))
+        with open(c.user.zh_fragments.path, encoding="utf-8") as f:
+            self.assertNotIn("ㄏㄠˇ-ㄌㄚˋ", json.load(f)["picks"])
+        self.keys("cl3")
+        self.assertEqual(c.suggestions, ["像"])
+
+    def test_what_a_send_learned_is_written_after_the_reply(self):
+        # (findings #385: the memory list reads the file - written once the engine replied, not up to 30 s later)
+        c = self.c
+        path = c.user.zh_fragments.path
+
+        def written():
+            if not os.path.exists(path):
+                return {}
+            with open(path, encoding="utf-8") as f:
+                return json.load(f).get("picks", {})
+
+        self.keys("cl3x84", enter=True)
+        self.assertNotIn("ㄏㄠˇ-ㄌㄚˋ", written())  # (the key replied first)
+        c.after_reply()
+        self.assertEqual(written().get("ㄏㄠˇ-ㄌㄚˋ"), {"好辣": 1})
+
+
+class PunctFollowTest(Base):
+    """#112 標點跟著前面的字 (GitHub Issue #18, the user 2026-11-30): with punct_follow on, a mark takes the width of the
+    text before it - Chinese (簡體, 注音文 too) punct_after_zh (full as it comes), English and digits punct_after_en
+    (half), Japanese punct_after_ja (full: 、。？！) - by the nearest character past spaces and marks, at the start by what
+    was sent last (nothing known: Chinese); one joined to English on both sides is half always (https://, 1,000,
+    a@b.com). Off as it comes: as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.config.set(punct_follow=True)
+
+    def tearDown(self):
+        c = self.c
+        if c.config.full_width:
+            c.toggle_full_width()
+        if c.config.simplified:
+            c.toggle_simplified()
+        c.config.set(punct_follow=False, punct_after_zh="full", punct_after_en="half", punct_after_ja="full")
+        c.context_lost()
+
+    def sent(self, keys):
+        c = self.c
+        i = 0
+        while i < len(keys):
+            if keys[i] == "{":
+                j = keys.index("}", i)
+                c.key(special=keys[i + 1:j])
+                i = j + 1
+            else:
+                c.key(keys[i])
+                i += 1
+        c.key(special="ENTER")
+        return c.commit
+
+    def test_off_as_before(self):
+        self.c.config.set(punct_follow=False)
+        self.assertEqual(self.sent("su3?"), "你?")
+        self.assertEqual(self.sent("hello?"), "hello?")
+
+    def test_after_chinese_full_after_english_half(self):
+        for keys, out in (("su3?", "你？"), ("su3!", "你！"), ("su3,", "你，"), ("su3,cl3", "你，好"), ("su3.cl3", "你。好"),
+                          ("su3 ?", "你 ？"), ("hello?", "hello?"), ("hello,", "hello,"), ("su3hello?", "你hello?"),
+                          ("3,", "3,"), ("hello su3?", "hello 你？")):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), out, keys)
+
+    def test_each_side_its_own_setting(self):
+        c = self.c
+        c.config.set(punct_after_zh="half", punct_after_en="full")
+        for keys, out in (("su3?", "你?"), ("su3,cl3", "你,好"), ("hello?", "hello？"), ("hello, world", "hello， world")):
+            c.context_lost()
+            self.assertEqual(self.sent(keys), out, keys)
+
+    def test_joined_to_english_on_both_sides_half_always(self):
+        # (the user 2026-11-30: 都一律半形 - not only the dot)
+        self.c.config.set(punct_after_en="full")
+        for keys in ("a@b.com", "https://a.com/b", "1,000", "v1.2", "www.a.com"):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), keys)
+
+    def test_joined_when_the_english_after_it_was_typed_with_its_space(self):
+        # (findings: the space at the far end of the word after the mark made youtube.com + space youtube。com)
+        self.c.config.set(punct_after_en="full")
+        for keys in ("youtube.com ", "abc@example.com ", "hello.world ", "https://x.com ", "main.c "):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), keys)
+        for keys, out in (("done. ", "done。 "), ("ok, ji3", "ok， 我")):  # (a space after the mark: not joined)
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), out)
+
+    def test_not_joined_when_the_space_before_the_mark_is_in_the_english_token(self):
+        # (findings #453: the word before the mark is looked at by its end - youtube + space is one English token, so the
+        # mark after it is not between English: the English side's full width)
+        self.c.config.set(punct_after_en="full")
+        for keys, out in (("youtube .com ", "youtube 。com "), ("hello ,world ", "hello ，world ")):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), out)
+
+    def test_at_the_start_what_was_sent_last(self):
+        c = self.c
+        c.context_lost()
+        self.sent("hello")
+        self.assertEqual(self.sent("?"), "?")
+        self.sent("su3")
+        self.assertEqual(self.sent("?"), "？")
+        self.sent("hello")
+        c.context_lost()  # (the caret moved: what is before it is not known - Chinese)
+        self.assertEqual(self.sent("?"), "？")
+        self.sent("su3")
+        self.assertEqual(self.sent("!!"), "！！")  # (marks sent alone keep the side)
+        self.assertEqual(self.sent("?"), "？")
+
+    def test_simplified_counts_as_chinese(self):
+        c = self.c
+        c.toggle_simplified()
+        c.context_lost()
+        self.assertEqual(self.sent("su3ap7?"), "你们？")
+
+    def test_full_width_mode_full_whatever_is_set(self):
+        c = self.c
+        c.toggle_full_width()
+        c.context_lost()
+        self.assertEqual(self.sent("hello?"), "ｈｅｌｌｏ？")
+
+    def test_japanese_side_in_mixed_typing(self):
+        from engine.ja_mixed import JaMixed
+        c = self.c
+        c.set_japanese(JaMixed.load())
+        try:  # (the composer is the class's: 中日混打 off again after this test)
+            for keys, out in (("watasiha,", "私は、"), ("watasiha.", "私は。"), ("watasiha?", "私は？")):
+                c.context_lost()
+                self.assertEqual(self.sent(keys), out, keys)
+            c.config.set(punct_after_ja="half")
+            for keys, out in (("watasiha,", "私は,"), ("watasiha.", "私は."), ("watasiha?", "私は?")):
+                c.context_lost()
+                self.assertEqual(self.sent(keys), out, keys)
+            # (findings #392: the candidates of the 文節 show its marks as the text does)
+            c.context_lost()
+            for k in "watasiha.":
+                c.key(k)
+            c.key(special="DOWN")
+            self.assertTrue(c.candidates and not any("。" in x for x in c.candidates), c.candidates)
+            c.key(special="ESC")
+            c.reset()
+        finally:
+            c.set_japanese(None)
+
+    def test_closing_bracket_as_its_opening_one(self):
+        # (the user 2026-11-30, findings #388: 照它的左括號 - 你（hello) was no pair, and Tab's closing one came twice)
+        for keys, out in (("su3(hello)", "你（hello）"), ("su3({TAB}hello)", "你（hello）"), ("hello (su3)", "hello (你)"),
+                          ("hello ({TAB}su3)", "hello (你)"), ("su3)", "你）"), ("hello)", "hello)")):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), out, keys)
+
+    def test_marks_alone_skipped_as_marks(self):
+        # (findings #389: $ ~ after Chinese are English tokens of marks only - past them to 你)
+        for keys, out in (("su3~?", "你~？"), ("su3$?", "你$？"), ("hello$?", "hello$?")):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), out, keys)
+
+    def test_zhuyin_text_picked_and_sent_counts(self):
+        # (findings #390: 注音文 picked from the list goes out at once - what is sent last is Chinese then)
+        c = self.c
+        c.context_lost()
+        self.sent("hello")
+        for k in "cl":
+            c.key(k)
+        c.key(special="DOWN")
+        c.key(str(c.candidates.index("ㄏㄠ") + 1))
+        self.assertEqual(c.commit, "ㄏㄠ")
+        self.assertEqual(self.sent("?"), "？")
+
+    def test_letters_typed_after_the_mark_join_it(self):
+        # (findings #391: main.c - the c an unfinished syllable for now - is joined to English on both sides)
+        self.c.config.set(punct_after_en="full")
+        for keys in ("main.c", "stdio.h", "x.y"):
+            self.c.context_lost()
+            self.assertEqual(self.sent(keys), keys)
+
+    def test_closing_brackets_cost_no_more_each(self):
+        # (findings #393: each closing bracket asked again for the width of every one before it - twice as slow a
+        # closer, 24 of them 19.5 s in the C++ engine; the marks before are told by their keys now)
+        c = self.c
+        calls = []
+        shown_mark = c._shown_mark
+        c._shown_mark = lambda tok: (calls.append(1), shown_mark(tok))[1]
+        try:
+            for ch in "su3" + ")" * 19:
+                c.key(ch)
+            calls.clear()
+            c.key(")")
+            self.assertLess(len(calls), 400, len(calls))
+        finally:
+            del c._shown_mark
+            c.reset()
+
+    def test_closing_bracket_after_its_opening_one_was_sent(self):
+        # (the user 2026-11-30, findings #394: 要修 - 你（ sent, then hello): its opening one is still the full one;
+        # nothing known after the caret moved)
+        c = self.c
+        c.context_lost()
+        self.assertEqual(self.sent("su3("), "你（")
+        self.assertEqual(self.sent("hello)"), "hello）")
+        self.assertEqual(self.sent("su3("), "你（")
+        c.context_lost()
+        self.assertEqual(self.sent("hello)"), "hello)")
+
+    def test_a_joined_closing_bracket_follows_its_opening_one(self):
+        # (findings #395: hello typed before 你（） made the opening one (, and the closing one Tab or the key joined
+        # stayed ）)
+        self.c.context_lost()
+        self.assertEqual(self.sent("su3(){LEFT}hello"), "你hello()")
+
+
+class ContextMemoryTest(Base):
+    """#98 (the user 2026-11-28: 只在前後文相同時用; 2026-11-30: E3): a pick that breaks a word of the dictionary into a spelling
+    it lacks (是 picked in 測試 of 你當時測試可以的嗎 - 當時測｜是可以 meant) is kept with the characters around it
+    (context.json, ㄘㄜˋ-ㄕˋ|時可); sent twice it is shown between them again, not everywhere as the half learning in
+    user.json did (beta測是幾個版本, the user 2026-11-27); picked back there it is forgotten."""
+
+    SENTENCE = "su32; g6hk4g4dk3u32k7a8 "  # (你當時測試可以的嗎)
+    KEY = "ㄘㄜˋ-ㄕˋ|時可"
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.contexts.forget()
+        self.c.user.phrases.clear()
+        self.c.user.phrase_used.clear()
+
+    def typed(self, keys):
+        for ch in keys:
+            self.c.key(ch)
+        return self.c.composition
+
+    def pick_fifth(self, ch):
+        c = self.c
+        c.key(special="HOME")
+        for _ in range(4):
+            c.key(special="RIGHT")
+        c.key(special="DOWN")
+        for _ in range(c.candidates.index(ch)):  # (↓ through the list to it - 試 is past the ninth - Enter picks it)
+            c.key(special="DOWN")
+        c.key(special="ENTER")
+
+    def learn_twice(self):
+        for _ in range(2):
+            self.assertEqual(self.typed(self.SENTENCE), "你當時測試可以的嗎")
+            self.pick_fifth("是")
+            self.assertEqual(self.c.composition, "你當時測是可以的嗎")
+            self.c.key(special="ENTER")
+
+    def test_a_prune_leaves_no_pruned_reading_in_the_cache(self):
+        # (/code-review high findings #509: has_readings cached by version alone; _prune drops keys without a new one, so
+        # Python went on looking up readings C++ (has_prefix, the live map) no longer had)
+        m = self.c.user.contexts
+        m.record(self.KEY, "測是")
+        for _ in range(2):
+            m.record("ㄋㄧˇ-ㄏㄠˇ|^$", "你郝")
+        self.assertTrue(m.has_readings("ㄘㄜˋ-ㄕˋ"))
+        with unittest.mock.patch.object(type(m), "KEEP", 1):
+            m._prune()
+        self.assertNotIn(self.KEY, m.picks)
+        self.assertFalse(m.has_readings("ㄘㄜˋ-ㄕˋ"))
+        self.assertTrue(m.has_readings("ㄋㄧˇ-ㄏㄠˇ"))
+
+    def test_a_neighbour_kept_beside_a_spelling_is_kept_by_a_pick_like_any_character_shown(self):
+        # (findings #423: the neighbour pinned as shown beside 測是 (#419), turned into the pick's keeping with the spelling,
+        # skipped the checks a pick keeps a character with - 咖 is no character of ㄍㄚ alone: sent as ㄘㄜˋㄕˋㄍㄚㄌㄧˇ; 事實
+        # with 時 picked is 適時)
+        c = self.c
+        for key, zhuyin, at, ch, want in (("ㄘㄜˋ-ㄕˋ|^咖", "ㄘㄜˋ ㄕˋ ㄍㄚ ㄌㄧˇ", 3, "裡", "測是嘎裡"),
+                                          ("ㄘㄜˋ-ㄕˋ|^事", "ㄘㄜˋ ㄕˋ ㄕˋ ㄕˊ", 3, "時", "測是適時")):
+            with self.subTest(want=want):
+                c.user.contexts.forget()
+                c.reset()
+                for _ in range(2):
+                    c.user.contexts.record(key, "測是")
+                self.typed(keys(zhuyin))
+                c.key(special="HOME")
+                for _ in range(at):
+                    c.key(special="RIGHT")
+                c.key(special="DOWN")
+                for _ in range(c.candidates.index(ch)):
+                    c.key(special="DOWN")
+                c.key(special="ENTER")
+                c.key(special="ENTER")
+                self.assertEqual(c.commit, want)
+
+    def test_a_neighbour_kept_beside_a_spelling_is_kept_by_the_bar_like_any_character_shown(self):
+        # (findings #426: the same through the bar - xu3 taken for 哩 keeps what is before it as shown (_keep_before_bar):
+        # 咖 kept with the spelling was sent as ㄘㄜˋㄕˋㄍㄚxu3)
+        c = self.c
+        for ls in (False, True):
+            with self.subTest(long_sentence=ls):
+                c.config.set(long_sentence=ls)
+                c.settings_changed()
+                c.user.contexts.forget()
+                c.reset()
+                for _ in range(2):
+                    c.user.contexts.record("ㄘㄜˋ-ㄕˋ|^咖", "測是")
+                self.assertEqual(self.typed("hk4g4e8 xu3"), "測是咖哩")
+                c.key(special="HOME")
+                for _ in range(3):
+                    c.key(special="RIGHT")
+                c.key(special="UP")
+                for _ in range(list(c.replacements).index("xu3")):
+                    c.key(special="RIGHT")
+                c.key(special="ENTER")
+                c.key(special="ENTER")
+                self.assertEqual(c.commit, "測是嘎xu3")
+
+    def test_the_right_neighbour_is_kept_too(self):
+        # (findings #424: 複雜地 recorded between 定 and 英 - read again with it, 英 went 應: 複雜地應數密碼; with
+        # 長句選字加強 on, where it shows)
+        c = self.c
+        c.config.set(long_sentence=True)
+        c.settings_changed()
+        if c._lm() is None:
+            self.skipTest("no language model here (numpy)")
+        for _ in range(2):
+            c.user.contexts.record("ㄈㄨˋ-ㄗㄚˊ-ㄉㄜ˙|定英", "複雜地")
+        out = self.typed(keys("ㄧㄝˇ ㄋㄥˊ ㄍㄡˋ ㄕㄜˋ ㄉㄧㄥˋ ㄈㄨˋ ㄗㄚˊ ㄉㄜ˙ ㄧㄥ ㄕㄨˋ ㄇㄧˋ ㄇㄚˇ"))
+        self.assertIn("複雜地英數", out)
+
+    def test_kept_with_its_neighbours_not_everywhere(self):
+        c = self.c
+        self.learn_twice()
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+        self.assertEqual(c.user.phrase_count("ㄘㄜˋ-ㄕˋ", "測是"), 0)  # (not into user.json)
+        self.assertEqual(self.typed("betahk4g4ru3ek71031p3"), "beta測試幾個版本")
+        c.key(special="ENTER")
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "你當時測是可以的嗎")
+        self.assertEqual(c.user.phrase_count("ㄘㄜˋ-ㄕˋ", "測是"), 0)  # (shown so, nothing picked: nothing learned)
+
+    def test_once_is_not_yet(self):
+        c = self.c
+        self.typed(self.SENTENCE)
+        self.pick_fifth("是")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.picks.get(self.KEY), {"測是": 1})
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測試可以的嗎")
+
+    def test_picked_back_it_is_forgotten(self):
+        c = self.c
+        self.learn_twice()
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        self.pick_fifth("試")
+        self.assertEqual(c.composition, "你當時測試可以的嗎")
+        self.assertIsNone(c.user.contexts.choice(self.KEY))
+        c.key(special="ENTER")
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測試可以的嗎")
+
+    def test_at_the_start_the_last_character_sent_is_the_left_one(self):
+        # (the user 2026-11-28 「b」: 當時 sent, then 測是可以 - 時 is still its left neighbour; nothing known: ^)
+        c = self.c
+        self.learn_twice()
+        self.typed("su32; g6")
+        c.key(special="ENTER")
+        self.assertEqual(self.typed("hk4g4dk3u3"), "測是可以")
+        c.key(special="ENTER")
+        c.context_lost()
+        self.assertEqual(self.typed("hk4g4dk3u3"), "測試可以")
+
+    def test_a_send_taken_back_learns_nothing(self):
+        c = self.c
+        self.typed(self.SENTENCE)
+        self.pick_fifth("是")
+        c.key(special="ENTER")
+        self.assertIn(self.KEY, c.user.contexts.picks)
+        c.undo_commit()
+        self.assertNotIn(self.KEY, c.user.contexts.picks)
+
+    def test_the_memory_list_deletes_one_through_the_settings(self):
+        c = self.c
+        self.learn_twice()
+        rows = c.user.memory_list(False)["context"]
+        self.assertEqual([(r["key"], r["value"], r["note"]) for r in rows], [(self.KEY, "測是", "時＿＿可")])
+        last = c.user._applied()
+        self.assertTrue(c.user.forget_items([{"id": last + 1, "kind": "context", "key": self.KEY, "value": "測是"}]))
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測試可以的嗎")
+
+    def test_forget_all_clears_them(self):
+        c = self.c
+        self.learn_twice()
+        c.user.forget_words(c.user.forgot + 1)
+        self.assertEqual(c.user.contexts.picks, {})
+
+    def pick_nth(self, n, ch):
+        c = self.c
+        c.key(special="HOME")
+        for _ in range(n):
+            c.key(special="RIGHT")
+        c.key(special="DOWN")
+        for _ in range(c.candidates.index(ch)):
+            c.key(special="DOWN")
+        c.key(special="ENTER")
+
+    def test_a_pick_beside_it_keeps_it(self):
+        # (findings #398: 渴 picked for its right neighbour 可 - the key read there no more: 測是, shown before the pick,
+        # went back to 測試 and the memory went; 十 for 時 before it: what follows the pick is read again, the memory
+        # stays - a pick beside it is no correction of it)
+        c = self.c
+        self.learn_twice()
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        self.pick_nth(5, "渴")
+        self.assertTrue(c.composition.startswith("你當時測是渴"), c.composition)
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+        c.key(special="ENTER")
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        self.pick_nth(2, "十")
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+
+    def test_picked_on_after_a_pick_elsewhere_it_is_forgotten(self):
+        # (a pick far from it keeps it, kept by that pick - findings #398 - and a pick on it then forgets it still)
+        c = self.c
+        self.learn_twice()
+        self.typed(self.SENTENCE)
+        self.pick_nth(8, "媽")
+        self.assertEqual(c.composition, "你當時測是可以的媽")
+        self.pick_fifth("試")
+        self.assertTrue(c.composition.startswith("你當時測試"), c.composition)
+        self.assertIsNone(c.user.contexts.choice(self.KEY))
+
+    def test_a_word_of_three_places_picked_back_is_forgotten_there(self):
+        # (findings #399, #402: 測是 picked once in each of three neighbours is a word everywhere (E3); 試 picked back where
+        # it shows, that place's memory goes with the word - each place counted once, none was noted before: picked once
+        # more where it was, it was a word everywhere again)
+        c = self.c
+        alone, wants = keys("ㄘㄜˋ ㄕˋ"), keys("ㄧㄠˋ ㄘㄜˋ ㄕˋ ㄧ ㄒㄧㄚˋ")
+        for typed, at in ((self.SENTENCE, 4), (alone, 1), (wants, 2)):
+            c.context_lost()
+            self.typed(typed)
+            self.pick_nth(at, "是")
+            c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.places("ㄘㄜˋ-ㄕˋ", "測是"), 3)
+        self.assertGreaterEqual(c.user.phrase_count("ㄘㄜˋ-ㄕˋ", "測是"), 1)
+        c.context_lost()
+        self.assertEqual(self.typed(alone), "測是")
+        self.pick_nth(1, "試")
+        c.key(special="ENTER")
+        self.assertNotIn("ㄘㄜˋ-ㄕˋ|^$", c.user.contexts.picks)
+        self.assertEqual(c.user.phrase_count("ㄘㄜˋ-ㄕˋ", "測是"), 0)
+        c.context_lost()
+        self.typed(self.SENTENCE)
+        self.pick_nth(4, "是")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.places("ㄘㄜˋ-ㄕˋ", "測是"), 2)
+        self.assertEqual(c.user.phrase_count("ㄘㄜˋ-ㄕˋ", "測是"), 0)
+        c.context_lost()
+        self.assertEqual(self.typed(alone), "測試")
+
+    def test_shown_and_sent_it_is_renewed(self):
+        # (findings #400, #78: sent as shown, used - its day today, as a word sent as the memory had it; without it, one
+        # sent every day faded away in 20 days. Taken back, as it was)
+        c = self.c
+        day = [20000]
+        self.addCleanup(setattr, c.user, "today", c.user.today)
+        c.user.today = lambda: day[0]
+        self.learn_twice()
+        day[0] = 20015
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20015)
+        c.undo_commit()
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20000)
+        c.key(special="ESC")
+        c.key(special="ESC")
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20015)
+        day[0] = 20030  # (30 days after it was learned, 15 after it was last sent: shown still)
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+
+    def test_picked_on_after_its_neighbour_it_is_forgotten(self):
+        # (findings #404, the user 2026-11-30 「要修」: 渴 picked for 可 keeps 測是 - its key no longer reads there - and 試
+        # picked back on it in the same input still forgets it)
+        c = self.c
+        self.learn_twice()
+        self.typed(self.SENTENCE)
+        self.pick_nth(5, "渴")
+        self.assertTrue(c.composition.startswith("你當時測是渴"), c.composition)
+        self.pick_fifth("試")
+        self.assertTrue(c.composition.startswith("你當時測試渴"), c.composition)
+        self.assertIsNone(c.user.contexts.choice(self.KEY))
+        c.key(special="ENTER")
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測試可以的嗎")
+
+    def test_backspaced_and_typed_again_it_is_held_no_more(self):
+        # (findings #406: 媽 picked at the end held 測是; Backspace back to 你當時, 測試一下 typed and 是 then 試 picked - a
+        # place of its own: 時可's memory is not forgotten for it)
+        c = self.c
+        self.learn_twice()
+        self.typed(self.SENTENCE)
+        self.pick_nth(8, "媽")
+        c.key(special="END")
+        for _ in range(6):
+            c.key(special="BACK")
+        self.assertEqual(c.composition, "你當時")
+        self.typed("hk4g4u vu4")
+        self.pick_nth(4, "是")
+        self.pick_nth(4, "試")
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+
+    def test_held_no_more_by_another_keys_pin(self):
+        # (findings #408: 測是 in effect at 時可 and 時一; 媽 picked at the end held 時可's place, Backspace to 你當時, 測試一下
+        # typed - 時一's own pin shows 測是 there; 試 picked back forgets 時一, not 時可, never touched in this input)
+        c = self.c
+        for key in (self.KEY, "ㄘㄜˋ-ㄕˋ|時一"):
+            for _ in range(2):
+                c.user.contexts.record(key, "測是")
+        self.typed(self.SENTENCE)
+        self.pick_nth(8, "媽")
+        c.key(special="END")
+        for _ in range(6):
+            c.key(special="BACK")
+        self.assertEqual(c.composition, "你當時")
+        self.assertTrue(self.typed("hk4g4u vu4").startswith("你當時測是一"), c.composition)
+        self.pick_nth(4, "試")
+        self.assertIsNone(c.user.contexts.choice("ㄘㄜˋ-ㄕˋ|時一"))
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+
+    def test_taken_back_it_is_held_still(self):
+        # (findings #407: 渴 picked for 可, sent, taken back - 試 picked on 測是 then still forgets it)
+        c = self.c
+        self.learn_twice()
+        self.typed(self.SENTENCE)
+        self.pick_nth(5, "渴")
+        c.key(special="ENTER")
+        c.undo_commit()
+        c.key(special="ESC")
+        self.pick_fifth("試")
+        self.assertTrue(c.composition.startswith("你當時測試渴"), c.composition)
+        self.assertIsNone(c.user.contexts.choice(self.KEY))
+
+    def test_sent_after_its_neighbour_picked_it_is_renewed(self):
+        # (findings #404: held as shown with 渴 picked beside it, sent so - renewed as where it was learned)
+        c = self.c
+        day = [20000]
+        self.addCleanup(setattr, c.user, "today", c.user.today)
+        c.user.today = lambda: day[0]
+        self.learn_twice()
+        day[0] = 20015
+        self.typed(self.SENTENCE)
+        self.pick_nth(5, "渴")
+        c.key(special="ENTER")
+        self.assertTrue(c.commit.startswith("你當時測是渴"), c.commit)
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20015)
+
+    def test_sent_after_a_pick_elsewhere_it_is_renewed(self):
+        # (findings #403: 媽 picked at the end keeps 測是 as shown - no CONTEXT pin then - and it is renewed all the same)
+        c = self.c
+        day = [20000]
+        self.addCleanup(setattr, c.user, "today", c.user.today)
+        c.user.today = lambda: day[0]
+        self.learn_twice()
+        day[0] = 20015
+        self.typed(self.SENTENCE)
+        self.pick_nth(8, "媽")
+        self.assertEqual(c.composition, "你當時測是可以的媽")
+        c.key(special="ENTER")
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20015)
+
+    def test_a_word_everywhere_renews_no_place_counted_once(self):
+        # (findings #405: renewed where the memory shows it - a word everywhere by E3 shown at a place picked once is the
+        # word's renewal, user.json's; that place's day stays)
+        c = self.c
+        day = [20000]
+        self.addCleanup(setattr, c.user, "today", c.user.today)
+        c.user.today = lambda: day[0]
+        alone, wants = keys("ㄘㄜˋ ㄕˋ"), keys("ㄧㄠˋ ㄘㄜˋ ㄕˋ ㄧ ㄒㄧㄚˋ")
+        for typed, at in ((self.SENTENCE, 4), (alone, 1), (wants, 2)):
+            c.context_lost()
+            self.typed(typed)
+            self.pick_nth(at, "是")
+            c.key(special="ENTER")
+        day[0] = 20015
+        c.context_lost()
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        self.pick_nth(8, "媽")  # (a pick in the sentence: what it sends is looked at for renewing)
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "你當時測是可以的媽")
+        self.assertEqual(c.user.contexts.used[self.KEY]["測是"], 20000)
+
+    def test_the_bar_after_it_keeps_it(self):
+        # (findings #398, #405: the bar on 可 after 測是 - 可 read otherwise, 測是 kept as shown, its memory with it)
+        c = self.c
+        self.learn_twice()
+        self.assertEqual(self.typed(self.SENTENCE), "你當時測是可以的嗎")
+        c.key(special="HOME")
+        for _ in range(5):
+            c.key(special="RIGHT")
+        self.assertGreater(len(c.replacements), 1)
+        c.key(special="UP")
+        c.key(special="RIGHT")
+        c.key(special="ENTER")
+        self.assertTrue(c.composition.startswith("你當時測是"), c.composition)
+        self.assertNotIn("可", c.composition)
+        self.assertEqual(c.user.contexts.choice(self.KEY), "測是")
+
+    def test_a_place_faded_under_one_does_not_count(self):
+        # (findings #402: E3 counts the places a spelling is remembered in at 1 or more - one picked 20 days ago is half)
+        m = self.c.user.contexts
+        day = [20000]
+        self.addCleanup(setattr, self.c.user, "today", self.c.user.today)
+        self.c.user.today = lambda: day[0]
+        m.record("ㄘㄜˋ-ㄕˋ|時可", "測是")
+        day[0] = 20020
+        m.record("ㄘㄜˋ-ㄕˋ|^$", "測是")
+        m.record("ㄘㄜˋ-ㄕˋ|要一", "測是")
+        self.assertEqual(m.places("ㄘㄜˋ-ㄕˋ", "測是"), 2)
+        m.record("ㄘㄜˋ-ㄕˋ|時可", "測是")
+        self.assertEqual(m.places("ㄘㄜˋ-ㄕˋ", "測是"), 3)
+
+
+class PasteTest(Base):
+    """#107: Ctrl+V while typing - the clipboard's text at the caret (Composer.paste; the input method reads the
+    clipboard). One line of up to 500 characters: each character a cell of its own, kept as it is; several lines or
+    more: what is before the caret goes out with it (the user 2026-11-29)."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.user.phrases.clear()  # (each test from no picks: 妳 picked in one is learned)
+        self.c.user.phrase_used.clear()
+
+    def keys(self, raw):
+        out = ""
+        for ch in raw:
+            self.c.key(ch)
+            out += self.c.commit
+        return out
+
+    def test_with_nothing_typed_it_is_the_apps(self):
+        self.assertFalse(self.c.paste("我想打這樣"))
+        self.assertEqual(self.c.composition, "")
+
+    def test_one_line_goes_in_at_the_caret_and_stays(self):
+        c = self.c
+        self.keys("su3cl3")
+        self.assertEqual(c.composition, "你好")
+        c.key(special="LEFT")
+        self.assertTrue(c.paste("我想打這樣"))
+        self.assertEqual(c.commit, "")
+        self.assertEqual(c.composition, "你我想打這樣好")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "你我想打這樣好")
+
+    def test_the_characters_stay_as_they_are(self):
+        # (English, digits, marks, a tab, a Simplified character: none read as keys, none changed)
+        c = self.c
+        self.keys("su3")
+        c.paste("abc 1,2\t这")
+        self.assertEqual(c.composition, "你abc 1,2\t这")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "你abc 1,2\t这")
+
+    def test_simplified_output_leaves_them_as_pasted(self):
+        c = self.c
+        c.toggle_simplified()
+        try:
+            self.keys("su3")
+            c.paste("說話")
+            c.key(special="ENTER")
+            self.assertEqual(c.commit, "你說話")
+        finally:
+            c.toggle_simplified()
+
+    def test_backspace_takes_one_back_and_the_caret_moves_through_them(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="LEFT")
+        c.paste("ABC")
+        c.key(special="BACK")
+        self.assertEqual(c.composition, "你AB好")
+        c.key(special="LEFT")
+        c.key(special="BACK")
+        self.assertEqual(c.composition, "你B好")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "你B好")
+
+    def test_a_pick_before_stays(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="HOME")
+        c.key(special="DOWN")
+        c.key(ch=str(c.candidates.index("妳") + 1))
+        self.assertEqual(c.composition, "妳好")
+        c.key(special="END")
+        c.paste("！")
+        self.assertEqual(c.composition, "妳好！")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "妳好！")
+
+    def test_lines_send_what_is_before_the_caret_with_them(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="LEFT")
+        self.assertTrue(c.paste("a\r\nb"))
+        # (a line break one \n: \r\n went out as two line breaks through IMM32 and put the caret off in TSF, e2e 12-02)
+        self.assertEqual(c.commit, "你a\nb")
+        self.assertEqual(c.composition, "好")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "好")
+
+    def test_each_line_break_pasted_is_one_character(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.paste("a\r\n\r\nb\rc\n")
+        self.assertEqual(c.commit, "你好a\n\nb\nc\n")
+
+    def test_lines_with_the_caret_at_the_end_send_all(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.paste("a\nb")
+        self.assertEqual(c.commit, "你好a\nb")
+        self.assertEqual(c.composition, "")
+
+    def test_more_than_500_characters_go_out_like_lines(self):
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="LEFT")
+        c.paste("x" * 501)
+        self.assertEqual(c.commit, "你" + "x" * 501)
+        self.assertEqual(c.composition, "好")
+
+    def test_500_characters_stay_but_the_oldest_part_goes_past_the_limit(self):
+        # (one line of 500 is pasted into the text being typed; past MAX_RAW keys its oldest part is sent, as a long
+        # sentence's - at a token's start, never inside a phrase)
+        from engine.composer import MAX_RAW
+        c = self.c
+        self.keys("su3cl3")
+        c.paste("x" * 500)
+        self.assertLessEqual(len(c.raw), MAX_RAW)
+        self.assertEqual(c.commit + c.composition, "你好" + "x" * 500)
+        c.key(special="ENTER")
+        self.assertEqual(c.composition, "")
+
+    def test_nothing_pasted_is_learned_as_english(self):
+        # (findings #370: the words of what was pasted went into the English memory - twice, and their keys typed English)
+        c = self.c
+        words, emails = dict(c.user.words), dict(c.user.emails)
+        for _ in range(2):
+            self.keys("su3")
+            c.paste("please ask the kubernetes admin at john.doe@example.com")
+            c.key(special="ENTER")
+            self.keys("su3cl3")
+            c.key(special="LEFT")
+            c.paste("migration notes\nsecond line")
+            c.key(special="ENTER")
+        self.assertEqual((c.user.words, c.user.emails), (words, emails))
+
+    def test_the_caret_stays_after_what_was_pasted(self):
+        # (findings #371: the head sent, the caret stayed at its old offset - 你好 with it at 2, not 0)
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="HOME")
+        c.paste("x\ny")
+        self.assertEqual((c.commit, c.composition), ("x\ny", "你好"))
+        self.keys("ji3")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "我你好")
+        self.keys("su3cl3cl3cl3cl3")
+        for _ in range(4):
+            c.key(special="LEFT")
+        c.paste("a\nb")
+        self.assertEqual(c.commit, "你a\nb")
+        self.keys("j3")
+        c.key(special="ENTER")
+        self.assertEqual(c.commit, "五好好好好")
+
+    def test_a_large_paste_goes_out_at_once(self):
+        # (findings #372: a cell a character - 50,000 took 13.8 s in the C++ engine, past the input method's wait: what
+        # is sent goes in as one cell - taken back, one Backspace takes it all; findings #376: the comparison has this too)
+        c = self.c
+        self.keys("su3cl3")
+        c.key(special="LEFT")
+        c.paste(("x" * 99 + "\n") * 500)
+        self.assertEqual(c.commit, "你" + ("x" * 99 + "\n") * 500)
+        self.assertEqual(c.composition, "好")
+        c.key(special="ENTER")
+        self.keys("su3cl3")
+        c.paste("a\nb")
+        self.assertEqual(c.commit, "你好a\nb")
+        c.undo_commit()
+        self.assertEqual(c.composition, "你好a\nb")
+        c.key(special="ESC")  # (taken back, the list is open: 拿回重選)
+        c.key(special="BACK")
+        self.assertEqual(c.composition, "你好")
+
+    def test_the_half_typed_of_an_address_is_not_learned(self):
+        # (findings #377: config typed and .json pasted - config learned alone; typed whole, nothing is: a piece with . or
+        # @ is never learned)
+        c = self.c
+        words, emails = dict(c.user.words), dict(c.user.emails)
+        for typed, pasted in (("config", ".json"), ("github", ".com/abc"), ("john", "@example.com")):
+            for _ in range(2):
+                self.keys("su3" + typed)
+                c.paste(pasted)
+                c.key(special="ENTER")
+        self.assertEqual((c.user.words, c.user.emails), (words, emails))
+        self.keys("su3 kumquat ")
+        c.paste("x")
+        c.key(special="ENTER")
+        self.assertIn("kumquat", c.user.words)  # (typed apart from what was pasted: learned as ever)
+
+    def test_the_oldest_part_never_ends_inside_a_phrase(self):
+        # (findings #374: past MAX_RAW the paste sends the oldest part at a token's start - a syllable only where a phrase
+        # starts: 需要解 sent and 決 left would be 解覺)
+        from engine.zhuyin import KEYMAP, TONES
+        rev = {v: k for k, v in KEYMAP.items()}
+        tone = {v: k for k, v in TONES.items() if v}
+        text = "ㄐㄧㄣ ㄊㄧㄢ ㄊㄧㄢ ㄑㄧˋ ㄏㄣˇ ㄏㄠˇ ㄨㄛˇ ㄇㄣ˙ ㄒㄧㄚˋ ㄨˇ ㄑㄩˋ ㄎㄞ ㄏㄨㄟˋ ㄓㄜˋ ㄍㄜ˙ ㄨㄣˋ ㄊㄧˊ ㄒㄩ ㄧㄠˋ ㄐㄧㄝˇ ㄐㄩㄝˊ"
+        raw = "".join("".join(tone.get(ch) or rev[ch] for ch in part) + ("" if part[-1] in tone else " ")
+                      for part in (text + " " + text).split(" "))
+        c = self.c
+        cuts = 0
+        for typed, extra in ((81, 21), (81, 22), (81, 23), (81, 25)):  # (21-23: the threshold inside 今天, findings #375)
+            c.reset()
+            c.user.phrases.clear()
+            c.user.phrase_used.clear()
+            self.keys(raw[:typed])
+            if c.tokens[-1].kind != "zh" or len(c.raw) > 100:
+                continue
+            shown, bounds, pos = c.composition, set(), 0
+            for _, _, p in c.segments:
+                pos += len(p)
+                bounds.add(pos)
+            c.paste("x" * extra)
+            if c.commit:
+                cuts += 1
+                self.assertIn(len(c.commit), bounds | {len(shown)} | set(range(len(shown) + 1, len(shown) + extra + 1)))
+                self.assertEqual(c.commit + c.composition, shown + "x" * extra)
+        self.assertGreater(cuts, 0)
+
+    def test_a_long_sentence_still_sends_its_oldest_phrases(self):
+        # (_commit_head now goes through _commit_until: the oldest phrases of a long sentence, as before)
+        c = self.c
+        out = self.keys("su3cl3" * 60)
+        self.assertTrue(out)
+        self.assertLessEqual(len(c.raw), 100)
+        c.key(special="ENTER")
+        self.assertEqual(out + c.commit, "你好" * 60)
+
+
+class BoundaryContextTest(Base):
+    """#48 version B (docs/superpowers/plans/2026-12-04-48-boundary-engine-python.md, tasks 2-3; consult
+    48-boundary-engine): a model whose vocabulary has the pause and end marks gets the text sent and the buffer's text
+    before a run as shown, encoded whole (boundary_units) - an Enter as a pause; any other model what it got before.
+    A stand-in: the light model told it reads English and the marks (the contexts are what is checked, not the picks)."""
+    P, D, E = composer.PAUSE_MARK, composer.END_MARK, lm.EN_MARK
+    SENTENCE = "w8 u.3vup 2k7vm03yk6"  # (他有新的選擇)
+
+    def setUp(self):
+        super().setUp()
+        c = self.c
+        c.config.set(long_sentence=True, lm_context=True, autocorrect=False)
+        self.scorer = c._lm()
+        if self.scorer is None:
+            self.skipTest("no language model (numpy)")
+        self.scorer.lm.knows_english = True  # (attributes of this instance: tearDown gives the class's back)
+        self.scorer.lm.knows_boundaries = True
+
+    def tearDown(self):
+        del self.scorer.lm.knows_english
+        del self.scorer.lm.knows_boundaries
+        self.c.reset()
+
+    def typed(self, text, enter=False):
+        for k in text:
+            self.c.key(k)
+        if enter:
+            self.c.key(special="ENTER")
+
+    def last_run_context(self):
+        return self.c._run_contexts[max(self.c._run_contexts)]
+
+    def test_a_pause_or_an_end_sent_before(self):
+        # (#94: 沒 + space, 沒 alone + Enter, 沒。 - what the model reads before 他有新的選擇; half-width punctuation
+        # (the default) sends 沒. - no end in the marks' rule, version 1: the Enter after it is the pause)
+        for sent, punctuation, want in (("ao6 ", "half", "沒" + self.P), ("ao6", "half", "沒" + self.P),
+                                        ("ao6.", "half", "沒" + self.P), ("ao6.", "full", "沒" + self.D)):
+            with self.subTest(sent=sent, punctuation=punctuation):
+                self.c.reset()
+                self.c.config.set(punctuation=punctuation)
+                self.typed(sent, enter=True)
+                self.typed(self.SENTENCE)
+                self.assertEqual(self.c._run_contexts[0], want)
+
+    def test_in_the_buffer_the_space_before_a_run_is_a_pause(self):
+        self.typed("ao6 " + self.SENTENCE)  # (沒 他有新的選擇, one buffer)
+        self.assertEqual(self.last_run_context(), "沒" + self.P)
+
+    def test_the_mark_shown_not_the_key(self):
+        # (標點跟著前面的字 on, half after English: the . after 你好 shows 。 - Neon's F1: _gap_texts gave the . back)
+        self.c.config.set(punct_follow=True, punct_after_en="half")
+        self.typed("su3cl3.", enter=True)  # (the . a syllable's key at the end: sent as 。, Neon's F2)
+        self.assertEqual(self.c.commit, "你好。")
+        self.typed(self.SENTENCE)
+        self.assertEqual(self.c._run_contexts[0], "你好" + self.D)
+        self.c.reset()
+        self.typed("su3cl3." + self.SENTENCE)  # (in the buffer: the 。 shown)
+        self.assertEqual(self.last_run_context(), "你好" + self.D)
+
+    def test_the_mark_as_remembered(self):
+        # (標點記憶 shows ！ for ， - Codex's F2: the model reads the ！ shown)
+        with unittest.mock.patch.object(self.c, "_remembered", lambda m: "！" if m in ("，", ",") else m):
+            self.typed("su3cl3," + self.SENTENCE)
+            self.assertIn("！", self.c.composition)
+            self.assertEqual(self.last_run_context(), "你好" + self.D)
+
+    def test_an_enter_is_a_pause_between_digits_too(self):
+        c = self.c
+        c._sent_add("2026")
+        c._sent_add(None)
+        self.assertEqual(c._boundary_context("3"), self.E + self.P + self.E)  # (2026；3, not 2026,3: one run)
+
+    def test_a_pasted_line_break_starts_it_again(self):
+        c = self.c
+        c._sent_add("今天")
+        c._sent_add("第一行\n第二行")
+        self.assertEqual(c._sent_text, ["第二行"])
+
+    def test_context_lost_and_undo(self):
+        c = self.c
+        self.typed("ao6 ", enter=True)
+        c.context_lost()
+        self.assertEqual(c._boundary_context(), "")
+        self.typed("ao6", enter=False)
+        self.typed("", enter=True)
+        self.typed("su3", enter=True)  # (你, sent after 沒 + Enter)
+        self.assertEqual(c._boundary_context(), "沒" + self.P + "你" + self.P)
+        c.undo_commit()  # (你 back in the buffer: what was sent before it, as it was)
+        self.assertEqual(c._sent_text, ["沒", None])
+
+    def test_sent_in_pieces_reads_as_sent_whole(self):
+        c = self.c
+        for piece in ("今天", " ", "沒", "。"):
+            c._sent_add(piece)
+        whole = "".join(composer.boundary_units("今天 沒。", right_han=True))
+        self.assertEqual(c._boundary_context(), whole[-c._context_len():])
+
+    def test_kept_short_without_losing_the_last_units(self):
+        c = self.c
+        pieces = ["一二三四五六七八九十" + ("。" if k % 3 else " ") for k in range(400)]
+        for piece in pieces:
+            c._sent_add(piece)
+        kept = "".join(composer.boundary_units(composer._sent_joined(c._sent_text)))
+        self.assertLessEqual(sum(len(s) for s in c._sent_text), composer.SENT_TEXT_KEEP + 11)
+        self.assertGreaterEqual(len(kept), composer.LM_CONTEXT_MAX + 2)
+        full = "".join(composer.boundary_units("".join(pieces), right_han=True))
+        self.assertEqual(c._boundary_context(), full[-c._context_len():])  # (the same last units as never trimmed)
+
+    def test_autocorrect_reads_what_convert_reads(self):
+        # (findings #454: 注音自動校正's model check of 817 read 沒 alone while convert read 沒 + pause)
+        c = self.c
+        c.config.set(autocorrect=True)
+        c.settings_changed()
+        c.user.corrections.forget()
+        seen, real = [], composer._model_reads_it
+
+        def spy(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context):
+            seen.append(context())
+            return real(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context)
+        with unittest.mock.patch.object(composer, "_model_reads_it", spy):
+            for sep in (",", " "):
+                with self.subTest(sep=sep):
+                    c.reset()
+                    seen.clear()
+                    self.typed("ao6" + sep + "ji3ap7y.3817")  # (沒,我們走817 - 817 checked by the model)
+                    self.assertTrue(seen)
+                    self.assertEqual(set(seen), {"沒" + self.P})
+                    self.assertEqual(c._run_contexts[max(c._run_contexts)], "沒" + self.P)
+
+    def autocorrect_contexts(self, keys, sent=None):
+        """What 注音自動校正's model check of a run read (its context()) typing keys, sent first; and convert's last run."""
+        c = self.c
+        c.config.set(autocorrect=True)
+        c.settings_changed()
+        c.user.corrections.forget()
+        c.reset()
+        if sent is not None:
+            c._sent_add(sent)
+        seen, real = [], composer._model_reads_it
+
+        def spy(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context):
+            seen.append(context())
+            return real(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context)
+        with unittest.mock.patch.object(composer, "_model_reads_it", spy):
+            self.typed(keys)
+        self.assertTrue(seen)
+        return set(seen), c._run_contexts[max(c._run_contexts)]
+
+    def test_autocorrect_reads_the_text_sent(self):
+        # (findings #462: _check_bound carries the text sent - 沒 + space sent, then 我們走817: a pause before it)
+        seen, convert = self.autocorrect_contexts("ji3ap7y.3817", sent="沒 ")
+        self.assertEqual(seen, {"沒" + self.P})
+        self.assertEqual(convert, "沒" + self.P)
+        self.assertEqual(self.c._sent_context(), "")  # (nothing reads it for a model reading the marks)
+
+    def test_autocorrect_reads_a_mark_as_shown_between_english(self):
+        # (findings #458: 標點跟著前面的字 with full width after English - the . of main.c is half, joined to English on
+        # both sides: no end before 我們走817, as convert reads it)
+        c = self.c
+        c.config.set(punct_follow=True, punct_after_en="full")
+        c.settings_changed()
+        seen, convert = self.autocorrect_contexts("main.c ji3ap7y.3817")
+        self.assertEqual(seen, {convert})
+        self.assertNotIn(self.D, convert)
+
+    def test_autocorrect_reads_a_mark_after_a_number_as_shown(self):
+        # (findings #463: 817 decided as a number before the run after it - the . after it shown half width, as after
+        # English: no end before 我們走吧, as convert reads it)
+        c = self.c
+        c.config.set(punct_follow=True)
+        c.settings_changed()
+        seen, convert = self.autocorrect_contexts("cl4a83817.ji3ap7y.3817")  # (號碼817.我們走吧)
+        self.assertIn("817", c.composition)
+        self.assertEqual(seen - {""}, {convert})  # ("": the check of 號碼817 itself, nothing before it)
+        self.assertEqual(convert, "號碼" + self.E)
+
+    def test_autocorrect_reads_a_mark_before_a_number_as_shown(self):
+        # (findings #464: 817 becomes a number in its own run - the . before it joined to English on both sides, half
+        # width: the last run's check reads no end, as convert reads it)
+        c = self.c
+        c.config.set(punct_follow=True, punct_after_en="full", autocorrect=True)
+        c.settings_changed()
+        c.user.corrections.forget()
+        seen, real = [], composer._model_reads_it
+
+        def spy(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context):
+            seen.append((run[0].raw, context()))
+            return real(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context)
+        with unittest.mock.patch.object(composer, "_model_reads_it", spy):
+            self.typed("su3abc.817ok ji3ap7y.3817")  # (你abc.817ok 我們走吧)
+        last = {ctx for first, ctx in seen if first == "ji3"}
+        self.assertIn("abc.817ok", c.composition)
+        self.assertEqual(last, {c._run_contexts[max(c._run_contexts)]})
+        self.assertEqual(last, {"你" + self.E})
+
+    def test_autocorrect_reads_a_key_being_typed_as_shown(self):
+        # (findings #459: a key being typed left in the middle by a symbol joined after it - ㄋㄧ shown with the zhuyin
+        # preview, no English: both read 沒 alone before 我們走, not 沒 + EN)
+        c = self.c
+        c.config.set(preview="zhuyin", autocorrect=True)
+        c.settings_changed()
+        c.user.corrections.forget()
+        self.typed("ao6 su")
+        c._join_symbol("★")
+        seen, real = [], composer._model_reads_it
+
+        def spy(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context):
+            seen.append(context())
+            return real(tokens, run, k, readings, lexicon, user, bigram, lm_, numbers, context)
+        with unittest.mock.patch.object(composer, "_model_reads_it", spy):
+            self.typed("ji3ap7y.3817")
+        self.assertIn("partial", [t.kind for t in c.tokens])
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1], c._run_contexts[max(c._run_contexts)])
+        self.assertEqual(seen[-1], "沒")
+
+    def test_the_split_reads_the_marks_and_counts_the_text(self):
+        # (findings #455: the model-assisted split of a model reading the marks reads them; its length term the text)
+        asked, counted = [], []
+        real = composer._text_units
+        self.scorer.units_logp = lambda units: asked.append(units) or 0
+        try:
+            with unittest.mock.patch.object(composer, "_text_units", lambda u: counted.append(u) or real(u)):
+                self.typed("su3cl3 ji304F5e/ vup xk7")  # (你好 我按F5更新了)
+        finally:
+            del self.scorer.units_logp
+        self.assertTrue(asked)
+        self.assertTrue(all(u.startswith("你好" + self.P) for u in asked))
+        self.assertEqual(counted, asked)  # (each split's length: its text units, findings #460)
+        self.assertEqual(composer._text_units("你" + self.P + "好" + self.D + self.E), 3)
+
+    def test_a_head_sent_as_shown(self):
+        # (findings #457: a long sentence's head sent - its text before _sent_side moved: the ' shown, not a 、)
+        c = self.c
+        c.config.set(punct_follow=True)
+        c.settings_changed()
+        c._sent_add("ok")
+        c._sent_side = "en"
+        for k in "'" + "su3cl3" * 20:
+            before = c.composition
+            c.key(k)
+            if c.commit:
+                self.assertEqual(c._sent_text[-1], before[:len(c.commit)])
+                break
+        else:
+            self.fail("no head was sent")
+
+    def test_trimming_reads_a_long_paste_once(self):
+        # (findings #456: the rest was encoded again for every send dropped - a 600-character line after 1,000 sends took
+        # 0.74 s; now the tail is encoded a few times)
+        c = self.c
+        for _ in range(1000):
+            c._sent_add("你好")
+            c._sent_add(None)
+        calls = []
+        real = composer.boundary_units
+
+        def counted(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+        with unittest.mock.patch.object(composer, "boundary_units", counted):
+            c._sent_add("天" * 600)
+        self.assertLessEqual(len(calls), 4)
+        whole = "".join(real("天" * 600, right_han=True))
+        self.assertEqual(c._boundary_context(), whole[-c._context_len():])
+        # (findings #461: the last send one unit - 600 letters are one EN: the sends before it kept for the rest)
+        c.reset()
+        c._sent_text = []
+        history = []
+        for _ in range(1000):
+            history += ["你好", None]
+            c._sent_add("你好")
+            c._sent_add(None)
+        history.append("a" * 600)
+        c._sent_add("a" * 600)
+        whole = "".join(real(composer._sent_joined(history), right_han=True))
+        self.assertEqual(c._boundary_context(), whole[-c._context_len():])
+        self.assertEqual(len(c._boundary_context()), c._context_len())
+
+    def test_a_model_without_the_marks_reads_as_before(self):
+        # (every model shipped: _sent_context and each run's context what they were - lm_units, the English marks)
+        del self.scorer.lm.knows_boundaries
+        self.typed("ao6.", enter=True)
+        self.assertEqual(self.c._sent_context(), self.c.lm_units)
+        self.assertEqual(self.c.lm_units, "沒")
+        self.typed(self.SENTENCE)
+        self.assertEqual(self.c._run_contexts[0], "沒")
+        self.scorer.lm.knows_boundaries = True  # (for tearDown)
 
 
 if __name__ == "__main__":

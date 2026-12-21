@@ -1,0 +1,32 @@
+# #97 (the user 2026-11-27): right after an opening bracket the hint is its closing one and Tab puts it in, the caret
+# staying between the two (what is typed then goes inside); after a character the hint is as ever (「注音 Tab: 符)
+su3{^[}{TAB}cl3{ENTER} => 你「好」
+su3{^[}{^{}{TAB}cl3{ENTER} => 你「『好』
+# with nothing typed, Ctrl + [ stays in the text being typed (before: it went out at once), so Tab closes it too - the
+# user's 「注音
+{^[}{TAB}5j4up {ENTER} => 「注音」
+# half-width ( after English: print( Tab -> print()
+print({TAB}{ENTER} => print()
+# with nothing typed, a key with a Chinese mark stays ([ in half width, Tab closes it); @ goes out at once as before
+[{TAB}{ENTER} => []
+@su3{ENTER} => @你
+# Ctrl + , with nothing typed stays: ↓ swaps it before it goes out
+{^,}{DOWN}2{ENTER}{ENTER} => 、
+# Backspace right after Tab takes both brackets (the user 2026-11-29, in place of findings #253); a pair inside the pair Tab closed (#254);
+# the closing bracket typed right before Tab's moves past it (#255), only that very one: a ] typed in English is a ] (#258)
+su3{^[}{TAB}{BACK}{ENTER} => 你
+{^[}{TAB}cl3{^{}{TAB}su3{ENTER} => 「好『你』」
+({TAB}){ENTER} => ()
+{^[}{TAB}a[1]{ENTER} => 「a[1]」
+# (the user 2026-11-29, 併進 #97) a closing key typed right after its opening bracket: the caret between (what is typed then
+# goes inside), the closing key again moves past it; "" too; nested; from the symbol keyboard (` g, ` h: 「 」) and Ctrl + [
+# then Ctrl + ]; Backspace between an empty pair takes both; [] then [ ] inside is [[]]; (len( Tab, a key typed and
+# deleted inside, then ) moves past that ) (findings #335 #341)
+cl3[]ji3]su3{ENTER} => 好[我]你
+cl3""ji3"su3{ENTER} => 好"我"你
+cl3[[]]]{ENTER} => 好[[]]
+cl3`g`hji3{ENTER} => 好「我」
+{^[}{^]}cl3{ENTER} => 「好」
+cl3[]{BACK}{ENTER} => 好
+cl3[][]ji3{ENTER} => 好[[我]]
+cl3(len({TAB}x{BACK}));{ENTER} => 好(len());

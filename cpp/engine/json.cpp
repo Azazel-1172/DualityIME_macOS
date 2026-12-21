@@ -1,12 +1,9 @@
 #include "json.h"
 
+#include <unordered_map>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace sz {
 
@@ -115,6 +112,9 @@ struct Parser {
             Json o = Json::object();
             ws();
             if (i < s.size() && s[i] == '}') { ++i; return o; }
+            // (past 32 members the keys are indexed: operator[] searched them all for each new one, the square of the
+            // keys - 20,000 of #80's fragments took 815 ms to read)
+            std::unordered_map<std::string, size_t> at;
             for (;;) {
                 ws();
                 std::string k;
@@ -124,7 +124,19 @@ struct Parser {
                 ++i;
                 Json v = value(depth + 1);
                 if (!ok) return {};
-                o[k] = std::move(v);  // a repeated key keeps its first place, like Python
+                auto& members = o.members();
+                if (members.size() < 32) {
+                    o[k] = std::move(v);  // a repeated key keeps its first place, like Python
+                } else {
+                    if (at.empty())
+                        for (size_t m = 0; m < members.size(); ++m) at.emplace(members[m].first, m);
+                    if (auto it = at.find(k); it != at.end()) {
+                        members[it->second].second = std::move(v);  // (its first place, the last value)
+                    } else {
+                        at.emplace(k, members.size());
+                        members.emplace_back(std::move(k), std::move(v));
+                    }
+                }
                 ws();
                 if (i < s.size() && s[i] == ',') { ++i; continue; }
                 if (i < s.size() && s[i] == '}') { ++i; return o; }
@@ -262,43 +274,6 @@ std::string Json::dump(int indent) const {
     std::string out;
     dump_to(out, indent, 0);
     return out;
-}
-
-bool read_file(const std::wstring& path, std::string& out) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    out.clear();
-    char buf[65536];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-    std::fclose(f);
-    return true;
-}
-
-bool write_file_atomic(const std::wstring& path, const std::string& data) {
-    // the folder may not exist yet (first run): create it, like os.makedirs
-    size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        std::wstring dir = path.substr(0, slash);
-        for (size_t p = dir.find_first_of(L"\\/", 3); ; p = dir.find_first_of(L"\\/", p + 1)) {
-            CreateDirectoryW(dir.substr(0, p).c_str(), nullptr);
-            if (p == std::wstring::npos) break;
-        }
-    }
-    std::wstring tmp = path + L".tmp";
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
-    if (!f) return false;
-    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok) return false;
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-}
-
-bool file_mtime(const std::wstring& path, long long& out) {
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return false;
-    out = (static_cast<long long>(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
-    return true;
 }
 
 }  // namespace sz

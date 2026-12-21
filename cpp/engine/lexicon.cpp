@@ -1,3 +1,4 @@
+#include <functional>
 #include "lexicon.h"
 
 #include <algorithm>
@@ -20,6 +21,23 @@ static const std::vector<std::pair<ustr, ustr>> kQuickFillSamples = {
     {U"0912345678", U"phone"}, {U"A123456789", U"id"}, {U"西元_年_月_日", U"birth"}, {U"_市_區_路_巷_號_樓", U"addr"},
     {U"感謝您的幫忙", U"tks"}, {U"(*'∀')~♥", U"em1"}, {U"( ˙ 3 ˙ )", U"em2"}, {U"(\"∀\")", U"em3"}, {U"∑( ° Δ °)", U"em4"},
 };
+
+namespace {
+constexpr double UNRANKED = -6.79;  // (a single character's score at or below this: no rank in the source; engine/lexicon.py)
+constexpr double RARE_SHARE = 0.1;  // (#106: an unranked reading under this share of its character's words; engine/lexicon.py)
+
+std::vector<ustr> syllables_of(const ustr& reading) {  // (Python: reading.split("-"))
+    std::vector<ustr> out(1);
+    for (char32_t ch : reading) {
+        if (ch == U'-')
+            out.emplace_back();
+        else
+            out.back() += ch;
+    }
+    return out;
+}
+
+}  // namespace
 
 Lexicon::Lexicon(const std::wstring& path) {
     std::string text;
@@ -50,18 +68,109 @@ Lexicon::Lexicon(const std::wstring& path) {
         for (auto& [p, s] : lst) mass[p] += std::pow(10.0, s);
     }
     for (auto& [p, m] : mass) reading_mass_[p] = std::log10(m);
+    load_shared(path.substr(0, path.find_last_of(L"/") + 1) + L"standin_readings.txt");
     // Names of well-known people and characters (names.txt next to the dictionary, made by
     // tools/build_names.py): kept apart from entries_, candidates for converting only
     // (phrase_candidates(..., names = true)); bigram.bin numbers the dictionary's words alone.
-    std::wstring names_path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"names.txt";
+    std::wstring names_path = path.substr(0, path.find_last_of(L"/") + 1) + L"names.txt";
     std::string names_text;
     if (read_file(names_path, names_text)) add_names(names_text);
     // the character usually typed right after an English word, by syllable (#42: CP + ㄓˊ is 值)
     std::string after_text;
-    if (read_file(path.substr(0, path.find_last_of(L"\\/") + 1) + L"after_english.txt", after_text))
+    if (read_file(path.substr(0, path.find_last_of(L"/") + 1) + L"after_english.txt", after_text))
         add_after_english(after_text);
-    script_.load(path.substr(0, path.find_last_of(L"\\/") + 1));  // 簡體輸出 (#32): the opencc folder next to it
+    script_.load(path.substr(0, path.find_last_of(L"/") + 1));  // 簡體輸出 (#32): the opencc folder next to it
     ok_ = true;
+}
+
+bool Lexicon::shared(const ustr& reading, const ustr& phrase) const {
+    if (share_off_) return false;
+    auto it = shared_.find(phrase);
+    return it != shared_.end() && std::find(it->second.begin(), it->second.end(), reading) != it->second.end();
+}
+
+bool Lexicon::shared_at(const ustr& phrase, const std::vector<ustr>& readings, int i, int l) const {
+    if (share_off_) return false;
+    auto it = shared_.find(phrase);
+    if (it == shared_.end()) return false;
+    for (const ustr& r : it->second) {  // (r: the syllables joined by -)
+        size_t pos = 0;
+        bool same = true;
+        for (int k = 0; k < l && same; ++k) {
+            const ustr& syl = readings[static_cast<size_t>(i + k)];
+            if (k > 0) {
+                if (pos >= r.size() || r[pos] != U'-') same = false;
+                ++pos;
+            }
+            if (same && (pos + syl.size() > r.size() || r.compare(pos, syl.size(), syl) != 0)) same = false;
+            pos += syl.size();
+        }
+        if (same && pos == r.size()) return true;
+    }
+    return false;
+}
+
+// engine/lexicon.py _shared_readings: the pairs of standin_readings.txt with every word reading a character so, and each
+// character's unranked reading that under RARE_SHARE of the weight of its words of 2+ characters reads so (or has none)
+void Lexicon::load_shared(const std::wstring& standin_path) {
+    std::set<std::pair<char32_t, ustr>> stand_ins;  // (character, syllable)
+    std::string text;
+    if (read_file(standin_path, text)) {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t nl = text.find('\n', pos);
+            if (nl == std::string::npos) nl = text.size();
+            std::string line = text.substr(pos, nl - pos);
+            pos = nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            size_t t1 = line.find('\t');
+            if (t1 == std::string::npos || t1 == 0) continue;
+            size_t t2 = line.find('\t', t1 + 1);
+            ustr ch = from_utf8(line.substr(0, t1));
+            ustr syl = from_utf8(line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1));
+            if (ch.size() == 1 && !syl.empty()) stand_ins.emplace(ch[0], syl);  // (a longer one never matches, as in Python)
+        }
+    }
+    auto mark = [&](const ustr& reading, const ustr& phrase) {
+        auto& readings = shared_[phrase];
+        if (std::find(readings.begin(), readings.end(), reading) == readings.end()) readings.push_back(reading);
+    };
+    std::unordered_map<char32_t, std::vector<std::pair<ustr, double>>> words;  // character -> (syllable, weight), first met
+    for (const auto& reading : order_) {
+        auto syls = syllables_of(reading);
+        for (auto& [p, s] : entries_[reading]) {
+            if (p.size() != syls.size()) continue;
+            if (!stand_ins.empty())
+                for (size_t k = 0; k < p.size(); ++k)
+                    if (stand_ins.count({p[k], syls[k]})) {
+                        mark(reading, p);
+                        break;
+                    }
+            if (p.size() > 1)
+                for (size_t k = 0; k < p.size(); ++k) {
+                    auto& w = words[p[k]];
+                    auto it = std::find_if(w.begin(), w.end(), [&](const std::pair<ustr, double>& e) { return e.first == syls[k]; });
+                    if (it == w.end())
+                        w.emplace_back(syls[k], std::pow(10.0, s));
+                    else
+                        it->second += std::pow(10.0, s);
+                }
+        }
+    }
+    for (const auto& reading : order_) {
+        if (reading.find(U'-') != ustr::npos) continue;
+        for (auto& [p, s] : entries_[reading]) {
+            if (p.size() != 1 || s > UNRANKED) continue;
+            double total = 0, mine = 0;
+            if (auto it = words.find(p[0]); it != words.end())
+                for (auto& e : it->second) {
+                    total += e.second;
+                    if (e.first == reading) mine = e.second;
+                }
+            if (total <= 0 || mine / total < RARE_SHARE) mark(reading, p);
+        }
+    }
 }
 
 // the units of a name as written in names.txt (#14): its characters with their readings, · (lit), letters; the |
@@ -261,6 +370,18 @@ bool Lexicon::reads_with_other_tones(const std::vector<ustr>& readings, const us
     for (size_t k = 0; k < readings.size(); ++k)
         if (!has({readings[k]}, ustr(1, phrase[k]))) return false;
     return true;
+}
+
+bool Lexicon::other_tone_shares(const std::vector<ustr>& readings) const {
+    // engine/lexicon.py other_tone_shares
+    if (readings.size() < 2 || shared_.empty()) return false;
+    for (auto* r : other_tones(readings))
+        for (auto& [p, _] : entries_.at(*r)) {
+            if (p.size() != readings.size()) continue;
+            for (size_t k = 0; k < p.size(); ++k)
+                if (shared(readings[k], ustr(1, p[k]))) return true;
+        }
+    return false;
 }
 
 std::vector<std::pair<const ustr*, ustr>> Lexicon::other_tones_words(const std::vector<ustr>& readings) const {
@@ -477,6 +598,31 @@ English load_english(const std::vector<std::wstring>& paths) {
     return e;
 }
 
+std::vector<std::string> load_completion(const std::wstring& path) {
+    std::vector<std::string> out;
+    std::string text;
+    if (!read_file(path, text)) return out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string w = strip(std::string_view(text).substr(pos, nl - pos));
+        pos = nl + 1;
+        if (!w.empty()) out.push_back(std::move(w));
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::vector<std::string>> completion_index(const std::vector<std::string>& everyday,
+                                                                          const std::vector<std::string>& extra) {
+    std::unordered_map<std::string, std::vector<std::string>> index;
+    std::unordered_set<std::string> seen;
+    for (const auto* list : {&everyday, &extra})
+        for (auto& w : *list)
+            if (w.size() >= 5 && seen.insert(w).second) index[w.substr(0, 3)].push_back(w);
+    return index;
+}
+
 ustr reading_key(const ustr& text_in) {
     ustr text = text_in;
     for (auto& c : text)
@@ -510,7 +656,7 @@ int today_days() { return static_cast<int>(std::time(nullptr) / 86400); }
 
 static std::wstring next_to(const std::wstring& path, const wchar_t* name) {
     if (path.empty()) return std::wstring();
-    size_t slash = path.find_last_of(L"\\/");
+    size_t slash = path.find_last_of(L"/");
     return (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + name;
 }
 
@@ -566,21 +712,69 @@ const std::unordered_set<std::string>& CorrectionMemory::codes() const {
     return codes_;
 }
 
-CorrectionMemory::CorrectionMemory(std::wstring path, std::function<int()> today)
-    : path_(std::move(path)), today_(std::move(today)) {}
+CorrectionMemory::CorrectionMemory(std::wstring path, std::function<int()> today, bool flat, size_t keep,
+                                   double min_uses)
+    : flat_(flat), keep_(keep), min_uses_(min_uses), path_(std::move(path)), today_(std::move(today)) {
+    if (flat_) load();  // (標點記憶: always on)
+}
 
-CorrectionMemory::Part CorrectionMemory::parse(const Json& raw) {
+std::optional<int> CorrectionMemory::day(const std::string& keys, const ustr& choice) const {
+    auto k = data_.used.find(keys);
+    if (k == data_.used.end()) return std::nullopt;
+    auto c = k->second.find(choice);
+    if (c == k->second.end()) return std::nullopt;
+    return c->second;
+}
+
+std::vector<std::tuple<ustr, std::vector<ustr>, double>> CorrectionMemory::starting(const std::vector<ustr>& readings,
+                                                                                 const ustr& chars) const {
+    // #80 (engine/lexicon.py ZhFragmentMemory.starting). The keys are sorted: those whose readings start with these and
+    // go on are the ones from "<readings>-" on that begin with it, in the same order as before. Only a key with a writing
+    // starting with chars can have its choice so (the choice is one of its writings), and only those are worked out and
+    // split (#106, measured 2026-12-02: an index by first syllable split every key of it each call - 98 us a call, 421 of
+    // the 5,611 ms the latency keys took with 長句選字加強 off, the user's memory and 14,000 fragments)
+    std::vector<std::tuple<ustr, std::vector<ustr>, double>> out;
+    if (!loaded_ || readings.empty()) return out;
+    std::string prefix;
+    for (auto& r : readings) {
+        prefix += to_utf8(r);
+        prefix += '-';
+    }
+    for (auto k = data_.picks.lower_bound(prefix);
+         k != data_.picks.end() && k->first.compare(0, prefix.size(), prefix) == 0; ++k) {
+        bool may = false;
+        for (auto& [w, _] : k->second)
+            if (starts_with(w, chars)) {
+                may = true;
+                break;
+            }
+        if (!may) continue;
+        auto text = choice(k->first);
+        if (!text) continue;
+        std::vector<ustr> syls = syllables_of(from_utf8(k->first));
+        if (text->size() == syls.size() && starts_with(*text, chars)) out.emplace_back(*text, syls, count(k->first, *text));
+    }
+    return out;
+}
+
+CorrectionMemory::Part CorrectionMemory::parse(const Json& raw, bool flat) {
     // whatever is broken is left out
     Part p;
     if (!raw.is_object()) return p;
-    const Json* part = raw.get(kKeysSection);
+    const Json* part = flat ? &raw : raw.get(kKeysSection);
     if (!part || !part->is_object()) return p;
     const Json* used = part->get("used");
     if (used && !used->is_object()) used = nullptr;
+    // (each key's days found in an index made once: used->get searched all its members for each key, the square of the
+    // keys - 20,000 of #80's fragments took about 300 ms to read)
+    std::unordered_map<std::string, const Json*> days_of;
+    if (used)
+        for (auto& [k, v] : used->members()) days_of.emplace(k, &v);
     if (const Json* picks = part->get("picks"); picks && picks->is_object()) {
         for (auto& [keys, choices] : picks->members()) {
             if (keys.empty() || !choices.is_object()) continue;
-            const Json* days = used ? used->get(keys) : nullptr;
+            auto found = days_of.find(keys);
+            const Json* days = found != days_of.end() ? found->second : nullptr;
             if (days && !days->is_object()) days = nullptr;
             for (auto& [c, n] : choices.members()) {
                 if (!n.is_number() || n.as_number() <= 0) continue;
@@ -602,7 +796,7 @@ void CorrectionMemory::load() {
     if (path_.empty() || !read_file(path_, text)) return;
     bool ok = false;
     Json raw = Json::parse(text, &ok);
-    if (ok) data_ = parse(raw);
+    if (ok) data_ = parse(raw, flat_);
 }
 
 void CorrectionMemory::enable(bool on) {
@@ -620,6 +814,19 @@ double CorrectionMemory::count(const std::string& keys, const ustr& choice) cons
     return faded_count(c->second, day, today_());
 }
 
+size_t CorrectionMemory::places(const std::string& prefix, const ustr& choice) const {
+    size_t n = 0;
+    for (auto k = data_.picks.lower_bound(prefix); k != data_.picks.end() && k->first.compare(0, prefix.size(), prefix) == 0;
+         ++k)
+        if (count(k->first, choice) >= 1) ++n;
+    return n;
+}
+
+bool CorrectionMemory::has_prefix(const std::string& prefix) const {
+    auto k = data_.picks.lower_bound(prefix);
+    return k != data_.picks.end() && k->first.compare(0, prefix.size(), prefix) == 0;
+}
+
 std::optional<ustr> CorrectionMemory::choice(const std::string& keys) const {
     if (!loaded_) return std::nullopt;
     auto k = data_.picks.find(keys);
@@ -627,7 +834,7 @@ std::optional<ustr> CorrectionMemory::choice(const std::string& keys) const {
     std::vector<std::pair<double, ustr>> counts;
     for (auto& [c, _] : k->second) counts.emplace_back(count(keys, c), c);
     std::sort(counts.begin(), counts.end(), [](auto& a, auto& b) { return a > b; });  // (as Python's reverse sort)
-    if (counts[0].first >= CORRECTION_MIN_USES && (counts.size() == 1 || counts[0].first > counts[1].first))
+    if (counts[0].first >= min_uses_ && (counts.size() == 1 || counts[0].first > counts[1].first))
         return counts[0].second;
     return std::nullopt;
 }
@@ -647,9 +854,26 @@ std::vector<CorrectionMemory::Change> CorrectionMemory::record(const std::string
     return {Change{keys, choice, was_count, was_day}};
 }
 
+std::vector<CorrectionMemory::Change> CorrectionMemory::touch(const std::string& keys, const ustr& choice) {
+    load();
+    double n = count(keys, choice);
+    std::optional<double> was_count;
+    std::optional<int> was_day;
+    if (auto k = data_.picks.find(keys); k != data_.picks.end())
+        if (auto c = k->second.find(choice); c != k->second.end()) was_count = c->second;
+    if (auto u = data_.used.find(keys); u != data_.used.end())
+        if (auto d = u->second.find(choice); d != u->second.end()) was_day = d->second;
+    if (n < 1 || (was_day && *was_day == today_())) return {};
+    ++version_;
+    data_.picks[keys][choice] = n;
+    data_.used[keys][choice] = today_();
+    return {Change{keys, choice, was_count, was_day}};
+}
+
 void CorrectionMemory::restore(const std::vector<Change>& changes) {
     ++version_;
-    for (auto& [keys, choice, count, day] : changes) {
+    for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
+        auto& [keys, choice, count, day] = *it;
         if (count) data_.picks[keys][choice] = *count;
         else if (auto k = data_.picks.find(keys); k != data_.picks.end()) {
             k->second.erase(choice);
@@ -671,13 +895,89 @@ void CorrectionMemory::forget() {
     save();
 }
 
-void CorrectionMemory::merge(const Json& raw) {
-    // the higher count and the later day of each: the same backup twice adds nothing
+std::vector<CorrectionMemory::Change> CorrectionMemory::learn_only(const std::string& keys, const ustr& choice) {
+    load();
+    auto now = this->choice(keys);
+    if (now && *now == choice) return touch(keys, choice);
+    std::vector<Change> changes;
+    auto p = data_.picks.find(keys);
+    if (p != data_.picks.end()) {
+        std::vector<ustr> others;
+        for (auto& [c, _] : p->second)
+            if (c != choice) others.push_back(c);
+        for (auto& o : others) {
+            std::optional<int> day;
+            auto u = data_.used.find(keys);
+            if (u != data_.used.end()) {
+                auto d = u->second.find(o);
+                if (d != u->second.end()) {
+                    day = d->second;
+                    u->second.erase(d);
+                }
+            }
+            changes.emplace_back(keys, o, p->second[o], day);
+            p->second.erase(o);
+        }
+    }
+    auto rec = record(keys, choice);
+    changes.insert(changes.end(), rec.begin(), rec.end());
+    return changes;
+}
+
+bool CorrectionMemory::forget_choice(const std::string& keys, const ustr& choice) {
+    // 記憶清單 (#65): one choice of these keys deleted; true when it was there (the caller saves)
+    load();
+    auto p = data_.picks.find(keys);
+    if (p == data_.picks.end() || !p->second.count(choice)) return false;
+    p->second.erase(choice);
+    if (p->second.empty()) data_.picks.erase(p);
+    auto u = data_.used.find(keys);
+    if (u != data_.used.end()) {
+        u->second.erase(choice);
+        if (u->second.empty()) data_.used.erase(u);
+    }
+    ++version_;
+    return true;
+}
+
+void CorrectionMemory::merge(const Json& raw, bool last_wins) {
+    // the higher count and the later day of each: the same backup twice adds nothing; last_wins (engine/lexicon.py
+    // JaPickMemory.merge): of each reading the backup's latest way only, taken when it is here already or later than
+    // every way here (then it replaces them), else what is here stays
     load();
     ++version_;
     int today = today_();
-    Part theirs = parse(raw);
-    for (auto& [keys, choices] : theirs.picks)
+    Part theirs = parse(raw, flat_);
+    for (auto& [keys, choices] : theirs.picks) {
+        if (last_wins) {
+            if (choices.empty()) continue;
+            auto u = theirs.used.find(keys);
+            auto day_of = [&](const ustr& c) {
+                if (u != theirs.used.end())
+                    if (auto d = u->second.find(c); d != u->second.end()) return d->second;
+                return today;
+            };
+            const ustr* best = nullptr;
+            for (auto& [c, n] : choices)  // (max by day, then count, then the choice: Python's max over the same key)
+                if (!best || std::make_tuple(day_of(c), n, c) > std::make_tuple(day_of(*best), choices.at(*best), *best))
+                    best = &c;
+            double n = choices.at(*best);
+            int day = day_of(*best);
+            auto mine = data_.picks.find(keys);
+            if (mine != data_.picks.end() && !mine->second.empty() && !mine->second.count(*best)) {
+                int my_day = 0;
+                if (auto mu = data_.used.find(keys); mu != data_.used.end())
+                    for (auto& [_, d] : mu->second) my_day = std::max(my_day, d);
+                if (day <= my_day) continue;
+                data_.picks[keys].clear();
+                data_.used[keys].clear();
+            }
+            double& count = data_.picks[keys][*best];
+            count = std::max(count, n);
+            int& my_day = data_.used[keys][*best];
+            my_day = std::max(my_day, day);
+            continue;
+        }
         for (auto& [c, n] : choices) {
             double& mine = data_.picks[keys][c];
             mine = std::max(mine, n);
@@ -687,6 +987,7 @@ void CorrectionMemory::merge(const Json& raw) {
             int& my_day = data_.used[keys][c];
             my_day = std::max(my_day, day);
         }
+    }
     save();
 }
 
@@ -695,55 +996,101 @@ size_t CorrectionMemory::size() const {
 }
 
 void CorrectionMemory::prune() {
-    std::vector<std::pair<double, std::string>> entries;  // (best, keys)
-    for (auto& [keys, choices] : data_.picks) {
-        double best = 0;
-        for (auto& [c, _] : choices) best = std::max(best, count(keys, c));
-        entries.emplace_back(best, keys);
+    // the keep_ key strings first by (best count, last day used, keys) whose best counts 1 at least, and of each the
+    // choices counting 1 at least (engine/lexicon.py _prune). (The first keep_ found with nth_element - the same as
+    // sorting them all: the order is a strict one - erased where they are, each key's days walked along with it:
+    // copying every key, sorting, a set of the kept and two lookups a count took 28 ms of 20,000 of #80's fragments)
+    using Picks = std::map<std::string, std::map<ustr, double>>;
+    using Days = std::map<ustr, int>;
+    struct Entry {
+        double best;
+        int last;
+        Picks::iterator it;
+        Days* days;  // (its days in used, or null)
+        bool low;    // (a choice counting under 1)
+    };
+    const int today = today_();
+    auto counted = [today](double n, const Days* days, const ustr& c) {  // (as count())
+        if (n == 0) return 0.0;
+        const int* day = nullptr;
+        if (days)
+            if (auto d = days->find(c); d != days->end()) day = &d->second;
+        return faded_count(n, day, today);
+    };
+    std::vector<Entry> entries;
+    entries.reserve(data_.picks.size());
+    auto u = data_.used.begin();
+    for (auto k = data_.picks.begin(); k != data_.picks.end(); ++k) {
+        while (u != data_.used.end() && u->first < k->first) ++u;
+        Days* days = u != data_.used.end() && u->first == k->first ? &u->second : nullptr;
+        Entry e{0, 0, k, days, false};
+        for (auto& [c, n] : k->second) {
+            double x = counted(n, days, c);
+            e.best = std::max(e.best, x);
+            e.low = e.low || x < 1;
+        }
+        if (days)
+            for (auto& [c, d] : *days) e.last = std::max(e.last, d);
+        entries.push_back(e);
     }
-    std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a > b; });
-    std::set<std::string> keep;
-    for (size_t i = 0; i < entries.size() && i < KEEP_CORRECTIONS; ++i)
-        if (entries[i].first >= 1) keep.insert(entries[i].second);
-    for (auto k = data_.picks.begin(); k != data_.picks.end();) {
-        if (!keep.count(k->first)) {
-            data_.used.erase(k->first);
-            k = data_.picks.erase(k);
+    const size_t keep = std::min(keep_, entries.size());
+    auto first = [](const Entry& a, const Entry& b) {
+        if (a.best != b.best) return a.best > b.best;
+        if (a.last != b.last) return a.last > b.last;
+        return a.it->first > b.it->first;
+    };
+    if (keep < entries.size())
+        std::nth_element(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(keep), entries.end(), first);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        Entry& e = entries[i];
+        if (i >= keep || e.best < 1) {  // (the others' iterators and days stay: std::map)
+            data_.used.erase(e.it->first);
+            data_.picks.erase(e.it);
             continue;
         }
-        for (auto c = k->second.begin(); c != k->second.end();) {
-            if (count(k->first, c->first) < 1) {
-                if (auto u = data_.used.find(k->first); u != data_.used.end()) u->second.erase(c->first);
-                c = k->second.erase(c);
+        if (!e.low) continue;
+        for (auto c = e.it->second.begin(); c != e.it->second.end();) {
+            if (counted(c->second, e.days, c->first) < 1) {
+                if (e.days) e.days->erase(c->first);
+                c = e.it->second.erase(c);
             } else {
                 ++c;
             }
         }
-        ++k;
     }
 }
 
 void CorrectionMemory::save() {
+    unsaved_ = false;
     if (path_.empty() || keep_file_) return;
     prune();
     Json out = Json::object();
     out["format"] = Json(1);
-    // (each member filled before the next is added: adding one may move the others)
+    // (each member filled before the next is added: adding one may move the others. The keys come from std::maps,
+    // unique and in order: appended straight to the members - operator[] searched them all for each one, the square
+    // of the keys: 20,000 of #80's fragments took 480 ms a send)
     Json picks = Json::object(), used = Json::object();
+    picks.members().reserve(data_.picks.size());
+    used.members().reserve(data_.used.size());
     for (auto& [keys, choices] : data_.picks) {
         Json c = Json::object();
-        for (auto& [choice, n] : choices) c[to_utf8(choice)] = Json(n);
-        picks[keys] = std::move(c);
+        for (auto& [choice, n] : choices) c.members().emplace_back(to_utf8(choice), Json(n));
+        picks.members().emplace_back(keys, std::move(c));
     }
     for (auto& [keys, days] : data_.used) {
         Json d = Json::object();
-        for (auto& [choice, day] : days) d[to_utf8(choice)] = Json(day);
-        used[keys] = std::move(d);
+        for (auto& [choice, day] : days) d.members().emplace_back(to_utf8(choice), Json(day));
+        used.members().emplace_back(keys, std::move(d));
     }
-    Json part = Json::object();
-    part["picks"] = std::move(picks);
-    part["used"] = std::move(used);
-    out[kKeysSection] = std::move(part);
+    if (flat_) {  // (標點記憶: picks and used at the top)
+        out["picks"] = std::move(picks);
+        out["used"] = std::move(used);
+    } else {
+        Json part = Json::object();
+        part["picks"] = std::move(picks);
+        part["used"] = std::move(used);
+        out[kKeysSection] = std::move(part);
+    }
     write_file_atomic(path_, out.dump());
 }
 
@@ -834,15 +1181,23 @@ void CustomPickMemory::save() {
 UserModel::UserModel(const std::wstring& path, std::function<int()> today)
     : corrections(next_to(path, L"keys.json"), [this] { return today_(); }),
       custom_picks(next_to(path, L"custom_picks.json"), [this] { return today_(); }),
+      punct(next_to(path, L"punct.json"), [this] { return today_(); }, true),
+      ja_phrases(next_to(path, L"ja_phrases.json"), [this] { return today_(); }, true, 5000),  // (findings #194)
+      ja_picks(next_to(path, L"ja_picks.json"), [this] { return today_(); }, true, 5000, 1),  // (#36 plan 7: once)
+      zh_fragments(next_to(path, L"zh_fragments.json"), [this] { return today_(); }, true, 20000),  // (#80)
+      contexts(next_to(path, L"context.json"), [this] { return today_(); }, true),  // (#98)
       path_(path), today_(std::move(today)) {
     if (!path.empty()) {
-        size_t slash = path.find_last_of(L"\\/");
+        size_t slash = path.find_last_of(L"/");
         custom_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"dictionary.json";
         quick_fill_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"quick_fill.json";
         simplified_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"user_simplified.json";
+        symbols_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"symbols.json";
+        ja_words_path_ = (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + L"ja_dictionary.json";
     }
     reload_custom();
     reload_quick_fill();
+    reload_symbols();
     std::string text;
     // 簡體輸出 (#32): what Simplified mode learned (read even when user.json is not there yet)
     if (!simplified_path_.empty() && read_file(simplified_path_, text)) {
@@ -938,6 +1293,89 @@ bool is_custom_english(const std::string& word) {
     return true;
 }
 
+bool custom_zhuyin_word(const ustr& word, ustr& han, ustr& syms) {
+    // see engine/lexicon.py custom_zhuyin_word (#104)
+    size_t n = 0;
+    while (n < word.size() && is_han(word[n])) ++n;
+    if (n == 0 || n > MAX_PHRASE_LEN || word.size() - n == 0 || word.size() - n > 4) return false;
+    for (size_t k = n; k < word.size(); ++k)
+        if (word[k] < U'\u3105' || word[k] > U'\u3129') return false;
+    han = word.substr(0, n);
+    syms = word.substr(n);
+    return true;
+}
+
+static bool reading_space(char32_t c) {
+    return c == U' ' || c == U'\t' || c == U'\n' || c == U'\r' || c == U'\u3000';
+}
+
+static ustr trim_spaces(const ustr& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && reading_space(s[a])) ++a;
+    while (b > a && reading_space(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+static bool syllable_shape_ok(const ustr& syl) {
+    // see engine/lexicon.py syllable_shape_ok (findings #354)
+    ustr s;
+    for (char32_t c : syl)
+        if (c != U'\u02CA' && c != U'\u02C7' && c != U'\u02CB' && c != U'\u02D9') s += c;
+    size_t k = 0;
+    bool initial = k < s.size() && s[k] >= U'\u3105' && s[k] <= U'\u3119';
+    k += initial;
+    bool medial = k < s.size() && s[k] >= U'\u3127' && s[k] <= U'\u3129';
+    k += medial;
+    bool final_ = k < s.size() && s[k] >= U'\u311A' && s[k] <= U'\u3126';
+    k += final_;
+    return k == s.size() && k > 0 && (medial || final_ || (s[0] >= U'\u3113' && s[0] <= U'\u3119'));
+}
+
+ustr custom_han_reading(const ustr& word, const ustr& reading) {
+    // see engine/lexicon.py custom_han_reading (#104, the user 2026-11-29)
+    // (findings #348: 注音 symbols only, as many syllables as Chinese characters - the characters alone, as written)
+    ustr key = reading_key(reading);
+    size_t han = std::count_if(word.begin(), word.end(), is_han);
+    bool symbols = std::all_of(reading.begin(), reading.end(), [](char32_t c) {
+        return (c >= U'\u3105' && c <= U'\u3129') || c == U'\u02CA' || c == U'\u02C7' || c == U'\u02CB' ||
+               c == U'\u02D9' || c == U'\u02C9' || c == U'-' || reading_space(c);
+    });
+    bool shaped = true;  // (ㄊㄚㄚ for 他ㄚ: the whole word, findings #354)
+    for (size_t a = 0; a <= key.size();) {
+        size_t b = key.find(U'-', a);
+        if (b == ustr::npos) b = key.size();
+        if (!syllable_shape_ok(key.substr(a, b - a))) shaped = false;
+        a = b + 1;
+    }
+    if (!key.empty() && symbols && shaped && static_cast<size_t>(std::count(key.begin(), key.end(), U'-')) + 1 == han)
+        return reading;
+    std::vector<std::pair<bool, ustr>> parts;
+    for (char32_t ch : word) {
+        bool han = is_han(ch);
+        if (!parts.empty() && parts.back().first == han) parts.back().second += ch;
+        else parts.push_back({han, ustr(1, ch)});
+    }
+    std::vector<ustr> groups;
+    std::function<bool(size_t, size_t)> match = [&](size_t i, size_t r) -> bool {
+        if (i == parts.size()) return trim_spaces(reading.substr(r)).empty();
+        if (parts[i].first) {
+            for (size_t end = r + 1; end <= reading.size(); ++end) {
+                groups.push_back(reading.substr(r, end - r));
+                if (match(i + 1, end)) return true;
+                groups.pop_back();
+            }
+            return false;
+        }
+        ustr lit = trim_spaces(parts[i].second);
+        while (r < reading.size() && reading_space(reading[r])) ++r;
+        return reading.compare(r, lit.size(), lit) == 0 && r + lit.size() <= reading.size() && match(i + 1, r + lit.size());
+    };
+    if (!match(0, 0)) return reading;
+    ustr out;
+    for (size_t k = 0; k < groups.size(); ++k) out += (k ? U" " : U"") + trim_spaces(groups[k]);
+    return out;
+}
+
 bool is_custom_mixed(const ustr& word) {
     // Chinese characters, letters, digits, single spaces (not first or last), - or ' between letters or
     // digits; at least one Chinese character and one letter or digit; at most 32 characters, MAX_PHRASE_LEN Chinese
@@ -988,6 +1426,52 @@ static bool is_han_text(const ustr& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](char32_t c) { return is_han(c); });
 }
 
+namespace {
+// Python's str.strip(): the characters str.isspace() is true for
+bool py_space(char32_t c) {
+    return c == U' ' || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+ustr py_strip(const ustr& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && py_space(s[b])) ++b;
+    while (e > b && py_space(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+}  // namespace
+
+const std::map<ustr, std::vector<ustr>>& UserModel::ja_words() {
+    // {"format": 1, "words": [[word, reading], ...]} (the settings tool's): a reading not hiragana (ー for a long vowel)
+    // or a word empty is left out; one reading may hold several words, in the file's order, a word given twice once
+    // (engine/lexicon.py UserModel.ja_words)
+    if (ja_words_path_.empty()) return ja_words_;
+    long long mtime = 0;
+    long long now = file_mtime(ja_words_path_, mtime) ? mtime : -1;
+    if (now == ja_words_mtime_) return ja_words_;
+    ja_words_mtime_ = now;
+    ja_words_.clear();
+    std::string text;
+    if (now != -1 && read_file(ja_words_path_, text)) {
+        bool ok = false;
+        Json data = Json::parse(text, &ok);
+        if (ok && data.is_object())
+            if (auto* list = data.get("words"); list && list->is_array())
+                for (auto& row : list->items()) {
+                    if (!row.is_array() || row.items().size() != 2 || !row.items()[0].is_string() ||
+                        !row.items()[1].is_string())
+                        continue;
+                    ustr word = py_strip(from_utf8(row.items()[0].as_string()));
+                    ustr reading = py_strip(from_utf8(row.items()[1].as_string()));
+                    bool kana = !reading.empty();
+                    for (char32_t ch : reading) kana = kana && ((ch >= 0x3041 && ch <= 0x3096) || ch == 0x30FC);
+                    if (word.empty() || !kana) continue;
+                    auto& ws = ja_words_[reading];
+                    if (std::find(ws.begin(), ws.end(), word) == ws.end()) ws.push_back(word);
+                }
+    }
+    return ja_words_;
+}
+
 bool UserModel::reload_quick_fill() {
     // {"format": 1, "items": [["text", "shortcut"], ...]}: rows that are not two strings, or with no text, left out.
     // No file (never saved): the samples; a file, even empty or unreadable: what it holds
@@ -1014,6 +1498,19 @@ bool UserModel::reload_quick_fill() {
     return true;
 }
 
+bool UserModel::reload_symbols() {
+    // no file or one breaking a rule: the built-in pages (symbols.cpp SymbolTable::load); true when read again
+    if (symbols_path_.empty()) return false;
+    long long mtime = 0;
+    bool exists = file_mtime(symbols_path_, mtime);
+    int state = exists ? 1 : 0;
+    if (state == symbols_state_ && (!exists || mtime == symbols_mtime_)) return false;
+    symbols_state_ = state;
+    symbols_mtime_ = mtime;
+    symbols = exists ? symbols::SymbolTable::load(symbols_path_) : symbols::SymbolTable();
+    return true;
+}
+
 bool UserModel::reload_custom() {
     // Re-read dictionary.json if it changed. Format:
     // {"words": [["華碩", "ㄏㄨㄚˊ ㄕㄨㄛˋ"], ["Kazuma", ""], ...], "shortcuts": [["addr", "台北市..."], ...]}
@@ -1030,6 +1527,7 @@ bool UserModel::reload_custom() {
     std::vector<std::string> cw;
     std::unordered_set<std::string> ce;
     std::unordered_set<ustr> cz;
+    std::unordered_map<ustr, std::vector<std::pair<std::vector<ustr>, ustr>>> czw;  // (#104)
     std::vector<ustr> order;
     std::vector<std::pair<ustr, std::vector<CustomUnit>>> entries;
     std::string text;
@@ -1052,12 +1550,24 @@ bool UserModel::reload_custom() {
                         cz.insert(phrase);
                         continue;
                     }
-                    ustr key = reading_key(from_utf8(row.items()[1].as_string()));
+                    ustr reading = from_utf8(row.items()[1].as_string());
+                    {
+                        ustr han0, syms0;  // (#104: 注音 written for the whole word too - AMIㄒㄧㄣ ㄍㄨㄥ ㄋㄥˊ)
+                        if (custom_zhuyin_word(phrase, han0, syms0) || is_custom_mixed(phrase))
+                            reading = custom_han_reading(phrase, reading);
+                    }
+                    ustr key = reading_key(reading);
                     if (key.empty()) continue;
                     std::vector<ustr> syllables = split(key, U'-');
                     size_t syls = syllables.size();
+                    ustr han, syms;
+                    if (custom_zhuyin_word(phrase, han, syms)) {
+                        // (#104: 好ㄉ; a version before reads a row written for the whole word with a syllable no key types)
+                        if (han.size() == syls) czw[syms].push_back({syllables, han});
+                        continue;
+                    }
                     if (is_custom_mixed(phrase)) {
-                        // (its 注音 is of the Chinese characters alone: a version before skips the row)
+                        // (a version before reads a row written for the whole word with a syllable no key types: not typed there)
                         if (static_cast<size_t>(std::count_if(phrase.begin(), phrase.end(), is_han)) == syls) {
                             std::vector<CustomUnit> units;
                             size_t k = 0;
@@ -1113,6 +1623,7 @@ bool UserModel::reload_custom() {
     ++custom_version;
     ++words_version_;
     custom_zhuyin = std::move(cz);
+    custom_zhuyin_words = std::move(czw);
     shortcuts = std::move(sc);
     chinese_shortcuts = std::move(chinese);
     return true;
@@ -1270,6 +1781,67 @@ std::vector<UserModel::PhraseChange> UserModel::phrases_changed(
     return out;
 }
 
+std::vector<UserModel::TouchChange> UserModel::touch_phrases(
+    const std::vector<std::optional<std::pair<ustr, char32_t>>>& units) {
+    // see engine/lexicon.py touch_phrases
+    std::vector<TouchChange> changed;
+    if (phrases.empty()) return changed;
+    size_t longest = 0;
+    for (auto& [key, _] : phrases) {
+        size_t n = 1 + static_cast<size_t>(std::count(key.begin(), key.end(), U'-'));
+        longest = std::max(longest, n);
+    }
+    int today = today_();
+    for (size_t i = 0; i < units.size(); ++i) {
+        ustr key, phrase;
+        for (size_t n = 1; n <= longest; ++n) {
+            if (i + n > units.size() || !units[i + n - 1]) break;
+            if (n > 1) key += U'-';
+            key += units[i + n - 1]->first;
+            phrase += units[i + n - 1]->second;
+            auto* bucket = phrases.find(key);
+            const double* stored = bucket ? bucket->find(phrase) : nullptr;
+            if (!stored) continue;
+            auto* days = phrase_used.find(key);
+            const int* day = days ? days->find(phrase) : nullptr;
+            double count = phrase_count(key, phrase);
+            bool half = *stored < 1 && count >= 0.5;  // (a half pick still kept is renewed too: #105)
+            if ((count < 1 && !half) || (day && *day == today)) continue;
+            bool shared = shared_entry(key, phrase);
+            changed.emplace_back(PhraseChange{key, phrase, *stored, day ? std::optional<int>(*day) : std::nullopt}, shared);
+            phrases[key].set(phrase, count);
+            phrase_used[key].set(phrase, today);
+            if (shared) {  // (Simplified mode: a shared pick stays shared - findings #185)
+                shared_phrases_[key].set(phrase, count);
+                shared_used_[key].set(phrase, today);
+            }
+        }
+    }
+    return changed;
+}
+
+bool UserModel::shared_entry(const ustr& key, const ustr& phrase) const {
+    if (!simplified) return false;
+    auto* bucket = simp_phrases_.find(key);
+    return !bucket || !bucket->find(phrase);
+}
+
+void UserModel::restore_touched(const std::vector<TouchChange>& changed) {
+    // (shared as it was when renewed, not as simp_phrases_ has it by now: findings #188)
+    for (auto& [change, was_shared] : changed) {
+        auto& [key, phrase, count, day] = change;
+        bool shared = was_shared && simplified;
+        auto put = [&](OrderedMap<ustr, OrderedMap<ustr, double>>& counts, OrderedMap<ustr, OrderedMap<ustr, int>>& days) {
+            if (count) counts[key].set(phrase, *count);
+            else if (auto* b = counts.find(key)) b->erase(phrase);
+            if (day) days[key].set(phrase, *day);
+            else if (auto* b = days.find(key)) b->erase(phrase);
+        };
+        put(phrases, phrase_used);
+        if (shared) put(shared_phrases_, shared_used_);
+    }
+}
+
 void UserModel::restore_phrases(const std::vector<PhraseChange>& changed) {
     for (auto& [key, phrase, count, day] : changed) {
         if (count) phrases[key].set(phrase, *count);
@@ -1314,6 +1886,11 @@ void UserModel::forget_words(int counter) {
         set_simplified(was_simplified);
         corrections.forget();  // (注音自動校正's habits and 代碼記憶, the setting on or off)
         custom_picks.forget();
+        punct.forget();  // (標點記憶, #83)
+        ja_phrases.forget();  // (日文's phrases, #36 plan 6)
+        ja_picks.forget();    // (日文選字學習, #36 plan 7)
+        zh_fragments.forget();  // (#80: the fragments Tab suggests)
+        contexts.forget();  // (#98: the spellings learned with their neighbours)
     }
 }
 
@@ -1471,6 +2048,118 @@ void UserModel::forget_emails(int counter) {
     }
 }
 
+namespace {
+// counts[key][value] and days[key][value] removed (an emptied key goes too); true when it was there
+template <class C, class D>
+bool drop_nested(C& counts, D& days, const ustr& key, const ustr& value) {
+    auto* bucket = counts.find(key);
+    if (!bucket || !bucket->contains(value)) return false;
+    bucket->erase(value);
+    if (bucket->empty()) counts.erase(key);
+    if (auto* d = days.find(key)) {
+        d->erase(value);
+        if (d->empty()) days.erase(key);
+    }
+    return true;
+}
+}  // namespace
+
+bool UserModel::forget_items(const Json& items) {
+    // see engine/lexicon.py forget_items: the items with an id above the last applied removed, each kind from where it
+    // is kept (english: user.json's and keys.json's AS_ENGLISH alike), once; a malformed item skipped
+    if (!items.is_array() || path_.empty()) return false;
+    std::wstring forgot_path = path_.substr(0, path_.find_last_of(L"/") + 1) + L"forgot.json";
+    if (forgot_applied < 0) {
+        forgot_applied = 0;
+        std::string text;
+        bool ok = false;
+        if (read_file(forgot_path, text)) {
+            Json raw = Json::parse(text, &ok);
+            const Json* n = ok && raw.is_object() ? raw.get("applied") : nullptr;
+            if (n && n->is_int()) forgot_applied = static_cast<int>(n->as_number());
+        }
+    }
+    auto id_of = [](const Json& it, int& id) {
+        const Json* v = it.is_object() ? it.get("id") : nullptr;
+        if (!v || !v->is_int()) return false;
+        id = static_cast<int>(v->as_number());
+        return true;
+    };
+    int top = -1;
+    for (auto& it : items.items()) {
+        int id;
+        if (id_of(it, id)) top = std::max(top, id);
+    }
+    if (top <= forgot_applied) return false;
+    bool was_simplified = simplified;
+    set_simplified(false);  // (the shared memory itself, not the view Simplified mode lays over it)
+    bool changed = false, keys_changed = false, simp_changed = false, punct_changed = false, ja_picks_changed = false,
+         ja_phrases_changed = false, fragments_changed = false, contexts_changed = false;
+    static const std::set<std::string> kinds = {"pick", "word", "email", "correction", "english", "simp_pick", "simp_term",
+                                                "punct", "ja_pick", "ja_phrase", "zh_fragment", "context"};
+    for (auto& it : items.items()) {
+        int id;
+        if (!id_of(it, id) || id <= forgot_applied) continue;
+        const Json* kind = it.get("kind");
+        const Json* key = it.get("key");
+        const Json* value = it.get("value");
+        if (!kind || !kind->is_string() || !kinds.count(kind->as_string()) || !key || !key->is_string() || !value ||
+            !value->is_string())
+            continue;
+        const std::string& k = kind->as_string();
+        const std::string& key8 = key->as_string();
+        const std::string& value8 = value->as_string();
+        if (k == "pick") {
+            changed |= drop_nested(phrases, phrase_used, from_utf8(key8), from_utf8(value8));
+        } else if (k == "word" || k == "email") {
+            auto& counts = k == "word" ? words : emails;
+            auto& days = k == "word" ? word_used : email_used;
+            if (counts.erase(key8)) {
+                days.erase(key8);
+                changed = true;
+                if (k == "word") ++words_version_;
+            }
+        } else if (k == "correction") {
+            keys_changed |= corrections.forget_choice(key8, from_utf8(value8));
+        } else if (k == "english") {
+            if (english.erase(key8)) changed = true;
+            keys_changed |= corrections.forget_choice(key8, U("en"));
+        } else if (k == "simp_pick") {
+            simp_changed |= drop_nested(simp_phrases_, simp_used_, from_utf8(key8), from_utf8(value8));
+        } else if (k == "simp_term") {
+            simp_changed |= drop_nested(replacements, replacement_used, from_utf8(key8), from_utf8(value8));
+        } else if (k == "punct") {  // (標點記憶, #83: the mark types its default again)
+            punct_changed |= punct.forget_choice(key8, from_utf8(value8));
+        } else if (k == "ja_pick") {  // (日文選字學習, #36 plan 7: the reading converts as the dictionary has it again)
+            ja_picks_changed |= ja_picks.forget_choice(key8, from_utf8(value8));
+        } else if (k == "ja_phrase") {  // (日文's phrases, #36 plan 7: no longer predicted first)
+            ja_phrases_changed |= ja_phrases.forget_choice(key8, from_utf8(value8));
+        } else if (k == "zh_fragment") {  // (#80: no longer suggested by Tab)
+            fragments_changed |= zh_fragments.forget_choice(key8, from_utf8(value8));
+        } else if (k == "context") {  // (#98: no longer shown between its neighbours)
+            contexts_changed |= contexts.forget_choice(key8, from_utf8(value8));
+        }
+    }
+    if (changed) save();
+    if (simp_changed && !simplified_path_.empty()) save_simplified();
+    if (keys_changed) corrections.save();
+    if (punct_changed) punct.save();
+    if (ja_picks_changed) ja_picks.save();
+    if (ja_phrases_changed) ja_phrases.save();
+    if (fragments_changed) zh_fragments.save();
+    if (contexts_changed) contexts.save();
+    set_simplified(was_simplified);
+    forgot_applied = top;
+    if (!keep_files_) {
+        Json out = Json::object();
+        out["format"] = Json(1);
+        out["applied"] = Json(top);
+        write_file_atomic(forgot_path, out.dump());
+    }
+    return changed || keys_changed || simp_changed || punct_changed || ja_picks_changed || ja_phrases_changed ||
+           fragments_changed || contexts_changed;
+}
+
 void UserModel::import_memory(int counter) {
     // a pick in both keeps the higher count and the later day: the same backup twice adds nothing
     // (see lexicon.py)
@@ -1483,11 +2172,11 @@ void UserModel::import_memory(int counter) {
 
 void UserModel::import_memory_now(int counter) {
     imported = counter;
-    size_t slash = path_.find_last_of(L"\\/");
+    size_t slash = path_.find_last_of(L"/");
     std::wstring path = (slash == std::wstring::npos ? std::wstring() : path_.substr(0, slash + 1)) + L"import-memory.json";
     std::string text;
     if (!read_file(path, text)) return;
-    _wremove(path.c_str());
+    sz_wremove(path.c_str());
     bool ok = false;
     Json data = Json::parse(text, &ok);
     if (!ok || !data.is_object()) return;
@@ -1536,6 +2225,12 @@ void UserModel::import_memory_now(int counter) {
     save();
     if (auto* ac = data.get("keys"); ac) corrections.merge(*ac);  // 校正記憶 / 代碼記憶: their own file, the setting on or off
     if (auto* cp = data.get("custom_picks"); cp) custom_picks.merge(*cp);  // 自訂詞彙 taken with Tab: its own file
+    if (auto* pm = data.get("punct"); pm) punct.merge(*pm);  // 標點記憶 (#83): its own file
+    if (auto* jp = data.get("ja_phrases"); jp) ja_phrases.merge(*jp);  // 日文's phrases (#36 plan 6): its own file
+    if (auto* zf = data.get("zh_fragments"); zf) zh_fragments.merge(*zf);  // #80: the fragments Tab suggests, its own file
+    if (auto* cx = data.get("context"); cx) contexts.merge(*cx);  // #98: the spellings learned with their neighbours
+    if (auto* jk = data.get("ja_picks"); jk) ja_picks.merge(*jk, true);  // 日文選字學習 (#36 plan 7): its own file, the
+    // last way picked of each reading kept (findings #210)
     if (auto* simp = data.get("simplified"); simp && simp->is_object()) {
         // 簡體輸出's own memory (#32): the higher count and the later day, as above (see lexicon.py)
         const Json* simp_used = simp->get("used");

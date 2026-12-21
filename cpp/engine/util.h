@@ -14,6 +14,22 @@ namespace sz {
 
 using ustr = std::u32string;
 
+// #114: a hash of a ustr a character at a time (std::hash<std::u32string> goes a byte at a time, four for each
+// character: hashing was a fifth of a key's time). Only for maps nobody walks through - an unordered map's order
+// follows its hash, and the engine's ties follow orders (OrderedMap keeps its own: its index may use this).
+struct UstrHash {
+    size_t operator()(std::u32string_view s) const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull ^ s.size();
+        for (char32_t c : s) h = (h + c) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 30;  // (splitmix64's ending: the low bits a bucket is picked by depend on all of it)
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBull;
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
+    }
+};
+
 ustr from_utf8(std::string_view s);
 std::string to_utf8(std::u32string_view s);
 inline ustr U(std::string_view ascii) { return ustr(ascii.begin(), ascii.end()); }  // ASCII only
@@ -59,9 +75,14 @@ inline bool ends_with(std::u32string_view s, std::u32string_view p) { return end
 ustr join(const std::vector<ustr>& parts, char32_t sep);
 std::vector<ustr> split(const ustr& s, char32_t sep);
 
+// The hash an OrderedMap's index uses: UstrHash for ustr keys (#114), std::hash otherwise.
+template <class K> struct IndexHash { using type = std::hash<K>; };
+template <> struct IndexHash<ustr> { using type = UstrHash; };
+
 // A dict that remembers insertion order, like Python's: the engine's ties are
-// broken by that order, so the C++ version must keep it too.
-template <class K, class V, class H = std::hash<K>>
+// broken by that order, so the C++ version must keep it too (its items in a vector, in that order; the index, whose
+// order nothing reads, only finds them).
+template <class K, class V, class H = typename IndexHash<K>::type>
 class OrderedMap {
 public:
     using Item = std::pair<K, V>;

@@ -21,10 +21,13 @@ public:
     std::optional<double> logp(const ustr& prev, const ustr& word) const;
 
 private:
-    std::unordered_map<ustr, int64_t> ids_;
-    std::vector<int64_t> keys_;
+    std::unordered_map<ustr, int64_t, UstrHash> ids_;
+    std::vector<int64_t> keys_;  // (previous id << SHIFT | id), sorted
     std::vector<int16_t> vals_;
     std::vector<int16_t> uni_;
+    // #114: keys_[rows_[a], rows_[a + 1]) are those with previous id a - logp looks there, not through all of keys_
+    // (millions: a lookup's every step was a cache miss)
+    std::vector<uint32_t> rows_;
 };
 
 }  // namespace sz

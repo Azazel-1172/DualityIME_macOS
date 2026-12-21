@@ -4,6 +4,7 @@
 // are in those two Python files.
 #pragma once
 #include <cstdint>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <string>
@@ -29,7 +30,10 @@ public:
     virtual ~LmModel() = default;
     // the model in the file (version 1 or 2), or nullptr (no file, another format, wrong sizes, cut short)
     static std::unique_ptr<LmModel> load(const std::wstring& path);
-    std::string tier = "light";  // the tier it was read for (LanguageModel::get; composer.cpp REFINE, #58)
+    // the tier it was read for (composer.cpp REFINE, #58), set only by LanguageModel::get after it checked the tier the
+    // file records: nothing else can give a model another tier (the user 2026-12-04 「兩個都做」; engine/composer.py
+    // _model_tier checks the same at run time)
+    const std::string& tier() const { return tier_; }
 
     virtual LmState start() const = 0;                          // after <s> (id 1)
     virtual LmState step(const LmState& state, int c) const = 0;  // after character id c
@@ -57,7 +61,14 @@ public:
     virtual double lm_weight() const { return -1.0; }
     virtual const std::unordered_map<ustr, int64_t>* order_thresholds() const { return nullptr; }
     virtual int context_max() const { return 0; }  // the context it was made for (0: no limit; #41)
+    // the tier the file was made for: a version 1 model is light's; a version 3 file records plus or max, a version 2
+    // file none ("") - LanguageModel::get refuses a file of another tier (engine/lm.py load_file; 2026-12-04)
+    virtual std::string file_tier() const { return "light"; }
     virtual size_t state_bytes() const = 0;        // about what one state keeps in memory (LmScorer's budget)
+
+private:
+    friend class LanguageModel;
+    std::string tier_ = "light";
 };
 
 // Version 1: a GRU over characters (engine/lm.py CharLM)
@@ -121,6 +132,7 @@ public:
     bool avx2() const override { return avx2_; }
     bool knows_english() const override { return true; }
     double lm_weight() const override { return weight_; }
+    std::string file_tier() const override { return file_tier_; }
     const std::unordered_map<ustr, int64_t>* order_thresholds() const override { return &thresholds_; }
     int context_max() const override { return context_max_; }
     size_t state_bytes() const override;
@@ -164,6 +176,7 @@ private:
     int64_t inv_sqrt_q16_ = 0;
     int context_max_ = 0;
     double weight_ = 0.6;
+    std::string file_tier_;  // (version 3's tier; "" for version 2)
     bool avx2_ = false;
     std::unordered_map<char32_t, int> ids_;
     std::unordered_map<ustr, int64_t> thresholds_;
@@ -176,8 +189,10 @@ private:
     mutable std::vector<int> all_;
 };
 
-// states (and scored syllables) kept across keys, then all dropped but the start (the same as
-// engine/lm.py: a sentence of 47 syllables typed with 注音自動校正 on makes about 1100; a version 1 state is 3 KB)
+// states (and scored syllables) kept across keys (a sentence of 47 syllables typed with 注音自動校正 on makes about 1100;
+// a version 1 state is 3 KB); over it, what neither this key nor the one before used is dropped; over twice it, what
+// this key did not use, then all but the start (#59: engine/lm.py drops all at once; a long sentence's key on max needs
+// most of the budget and was dropped part way, stepping it all again)
 constexpr size_t LM_STATES_KEPT = 3000;
 // ...and the states within this many bytes (#41: a version 2 state is 15 KB for light, 55 KB for a max Transformer;
 // what is kept changes the time, never a score - Task 18 measures the time against it)
@@ -188,15 +203,60 @@ constexpr size_t LM_VIEWS_KEPT = 64;
 // #41: one English or letters-and-digits run in a context, for a model that knows English (engine/lm.py EN_MARK)
 constexpr char32_t EN_MARK = 0xE000;
 
+// #59: the key the engine is on (Composer::key counts them): an entry of LmScorer's caches remembers the last key that
+// used it. From 2, so "the key before" is never below 1. Not thread-safe, as LmScorer.
+inline uint64_t g_lm_key = 2;
+inline void lm_next_key() { ++g_lm_key; }
+
+// one of LmScorer's caches: each entry marked with the key that last found, read or wrote it. References to values
+// stay valid while other entries are added (an unordered_map's nodes stay put).
+template <class V> class KeyCache {
+public:
+    size_t size() const { return m_.size(); }
+    bool has(const ustr& k) { return find(k) != nullptr; }
+    V* find(const ustr& k) {
+        auto it = m_.find(k);
+        if (it == m_.end()) return nullptr;
+        it->second.used = g_lm_key;
+        return &it->second.v;
+    }
+    V& at(const ustr& k) {
+        Entry& e = m_.at(k);
+        e.used = g_lm_key;
+        return e.v;
+    }
+    V& put(ustr k, V v) {
+        Entry& e = m_[std::move(k)];
+        e.v = std::move(v);
+        e.used = g_lm_key;
+        return e.v;
+    }
+    void clear() { m_.clear(); }
+    // drops the entries last used before key `before`
+    void drop_before(uint64_t before) {
+        for (auto it = m_.begin(); it != m_.end();) it = it->second.used < before ? m_.erase(it) : std::next(it);
+    }
+
+private:
+    struct Entry {
+        V v{};
+        uint64_t used = 0;
+    };
+    std::unordered_map<ustr, Entry> m_;
+};
+
 // The model's score of a text written for some syllables, as convert() uses it (engine/lm.py
 // Scorer): each character among the characters its syllable may be (every one a word of the
 // dictionary writes for it), the text from the start of the run of Chinese (<s>, nothing
 // before it). States are kept by text: the hypotheses of one key and the keys after it share
-// their beginnings (LM_STATES_KEPT, then started again). Not thread-safe (the engine handles
-// one request at a time).
+// their beginnings (within LM_STATES_KEPT: what recent keys did not use is dropped first, #59).
+// Not thread-safe (the engine handles one request at a time; only the model's arithmetic below
+// it may use other threads, lm_pool.h).
 class LmScorer {
 public:
     LmScorer(const LmModel& lm, const Lexicon& lexicon);
+    // (#36 plan 5b: the Japanese model - whole-text scores only, no syllable candidates, so no Chinese dictionary)
+    explicit LmScorer(const LmModel& lm);
     // sorted ids of every character a word of the dictionary writes for the syllable (0 for one
     // the model does not know), or nullptr
     const std::vector<int>* candidates(const ustr& syllable) const;
@@ -233,13 +293,19 @@ private:
     LmScorer(const LmScorer& base, const ustr& context);  // (view's)
     void clear() const;
     void room() const;
-    // room's test with this many states and masses more (all the views together for a view), and what room drops
-    bool full(size_t states, size_t masses) const;
-    void drop() const;
+    struct Sizes {
+        size_t states = 0, scores = 0, masses = 0;
+    };
+    Sizes sizes() const;  // the caches' sizes (all the views together for a view)
+    bool over(const Sizes& s, size_t more_states, size_t more_masses, size_t more_scores, size_t times) const;
+    // room's test with this many states, masses and scores more, against the budget times `times`
+    bool full(size_t states, size_t masses, size_t scores = 0, size_t times = 1) const;
+    // what room drops when there is no room for this many more (#59: see LM_STATES_KEPT); may_clear false: never all
+    void drop(size_t states = 0, size_t masses = 0, size_t scores = 0, bool may_clear = true) const;
     LmState state(const ustr& text) const;
 
     const LmModel& lm_;
-    const Lexicon& lexicon_;
+    const Lexicon* lexicon_ = nullptr;  // (null: the Japanese model, no syllable candidates)
     std::shared_ptr<const std::unordered_map<ustr, std::vector<int>>> cands_;  // (shared with the views)
     std::shared_ptr<const std::unordered_map<int, char32_t>> chars_;  // a character of each id of cands_ (top_chars)
     ustr context_;                    // a view's context ("" for the scorer itself)
@@ -247,9 +313,13 @@ private:
     LmState start_;                   // <s>, then the context
     size_t kept_ = LM_STATES_KEPT;    // states kept: LM_STATES_KEPT, fewer for a large state (LM_STATES_BYTES)
     mutable std::list<std::unique_ptr<LmScorer>> views_;  // the views kept, the one used most lately first
-    mutable std::unordered_map<ustr, LmState> states_;
-    mutable std::unordered_map<ustr, std::vector<int64_t>> score_cache_;  // before + U'\0' + syllable
-    mutable std::unordered_map<ustr, int64_t> mass_cache_;               // before + U'\0' + syllable
+    mutable KeyCache<LmState> states_;
+    mutable KeyCache<std::vector<int64_t>> score_cache_;  // before + U'\0' + syllable
+    mutable KeyCache<int64_t> mass_cache_;               // before + U'\0' + syllable
+    // (drop's: the key it last trimmed in and how far - 1 what the key before did not use either, 2 what this key did
+    // not use - for the scorer's own caches, and on the scorer for all its views together: the two budgets apart)
+    mutable uint64_t trimmed_key_ = 0, views_trimmed_key_ = 0;
+    mutable int trimmed_ = 0, views_trimmed_ = 0;
     mutable std::vector<int> every_;  // 0 .. V-1 (units_logp), made on first use
 };
 

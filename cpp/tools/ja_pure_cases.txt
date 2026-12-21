@@ -1,0 +1,27 @@
+# e2e-args: -Config cpp/tools/ja_config.json
+# 純日文 (#36 plan 3) through the real IME: Ctrl+F2 to the Japanese side and back on each line (the side outlives the
+# line); the expected text is what the reference engine gives for the same keys (tools/ja_convert.py --keys), so a
+# line checks the IME, the engine process and the C++ composer together, the conversion itself being tests/test_ja*.
+# (the Japanese side starts in 中日混打, plan 4: the first line goes there, Shift to 純日文, back - every line after lands
+# in 純日文, the Japanese side's last mode; Chinese typed right after as ever)
+{^F2}{SHIFT}{^F2}su3cl3{ENTER} => 你好
+{^F2}kyouhaiitenki{ENTER}{^F2} => 今日はいい天気
+{^F2}watasihagakusei{LEFT}nihonnno{ENTER}{^F2} => 私は日本の学生
+{^F2}hasi{HOME}{DOWN}{DOWN}{ENTER}{END}wowataru{ENTER}{^F2} => 橋を渡る
+{^F2}gakkounoshukudaiwoshita{DOWN}{DOWN}{ENTER}{ENTER}{^F2} => 学校の宿題を下
+{^F2}kyouhaiitenki{HOME}{SLEFT}{ENTER}{ENTER}{^F2} => 今日はいい天気
+{^F2}senta-{F8}{ENTER}{^F2} => ｾﾝﾀｰ
+{^F2}baggu{F8}{ENTER}{^F2} => ﾊﾞｯｸﾞ
+{^F2}{^F7}kyou{ENTER}{^F8}{^F2} => キョウ
+{^F2}kyouk{BACK}{ENTER}{^F2} => 今日
+{^F2}konnnichiha,genkidesuka?{ENTER}{^F2} => こんにちは、元気ですか？
+{^F2}kyou{SPACE}a{ENTER}{^F2} => 今日　あ
+# switching sides with text being typed sends it (Japanese, then Chinese), nothing typed twice
+{^F2}kyou{^F2} => 今日
+su3cl3{^F2}{^F2} => 你好
+# Chinese as before after a round trip
+{^F2}{^F2}su3cl3{ENTER} => 你好
+# plan 6: the prediction - Tab takes the hint (the whole word), ↓ on what Tab took lists the other predictions first
+{^F2}arig{TAB}{^F2} => ありがとうございました
+{^F2}tabe{TAB}{LEFT}{DOWN}{ENTER}{^F2} => 食べて
+{^F2}oneg{TAB}{^F2} => お願いします

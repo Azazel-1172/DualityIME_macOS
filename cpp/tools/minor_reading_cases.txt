@@ -1,0 +1,14 @@
+# End-to-end checks of #106 (the user 2026-11-29: 哪間 came out 那間; 英國元素在哪 and 另外剛剛第2題 reported): a pair counts
+# only the reading typed of a phrase read so as another character's stand-in (那 ㄋㄚˇ for 哪: data/standin_readings.txt)
+# or by a rare reading (有 ㄧㄡˋ, 的 ㄉㄧˋ); 那 typed ㄋㄚˋ as before
+#   make e2e E2E=cpp/tools/minor_reading_cases.txt
+u/ eji6m06nj4y94s83{ENTER} => 英國元素在哪
+g41j6g4y94s84{ENTER} => 是不是在那
+xu/4j94e; e; 2u4{ENTER} => 另外剛剛第
+s83ru0 {ENTER} => 哪間
+su3g;4h4gji n0 c04u,4g42k7aj4ej8 su.6s93s83ru0 {ENTER} => 你上次說三和夜市的木瓜牛奶哪間
+g4s83ru0 {ENTER} => 是哪間
+su3ul4fm4s831u0 {ENTER} => 你要去哪邊
+s831p3gj 1u3rul4cl3d04{ENTER} => 哪本書比較好看
+# a pick keeps the word of the readings typed (findings #367: #106's first fallback for 多汁 made 人士, 事 picked, 任事)
+bp6g4{DOWN}2{ENTER} => 人事

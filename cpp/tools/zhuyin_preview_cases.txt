@@ -1,6 +1,6 @@
 # End-to-end checks with the typing preview set to zhuyin (an unfinished syllable shows as zhuyin)
-#   powershell -ExecutionPolicy Bypass -File cpp\tools\e2e.ps1 cpp\tools\zhuyin_preview_cases.txt -Config cpp\tools\zhuyin_preview.json
-# e2e-args: -Config cpp\tools\zhuyin_preview.json
+#   make e2e E2E=cpp/tools/zhuyin_preview_cases.txt
+# e2e-args: -Config cpp/tools/zhuyin_preview.json
 su3cl3{ENTER} => 你好
 # an unfinished syllable goes out as its zhuyin
 su{ENTER} => ㄋㄧ

@@ -1,0 +1,8 @@
+# e2e-args: -SlowStart 8
+# #92: typing while the engine still loads on a slow computer - the test engine held to an eighth of one processor and
+# the keys sent 0.1 s after it starts (e2e.ps1 -SlowStart). A smoke test of the whole way only: the box's first request
+# (its state, at the focus) takes the long wait, so the keys find the engine loaded with the old pipe client too
+# (measured 2026-11-28, twice: code-reviewer findings #297). The rule itself is held by cpp/tools/engine_client_test.cpp
+# (tests/test_engine_client.py), against a fake engine.
+su3{ENTER} => 你
+cl3{ENTER} => 好
