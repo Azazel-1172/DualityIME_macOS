@@ -14,6 +14,8 @@
 #   make live          the same key scripts typed into a real text view through the installed input method (make install
 #                      first; the screen unlocked; it takes the keyboard focus a few minutes - LIVE="-v file", "--plain")
 #   make preview       the input method's windows drawn into macos/build/preview/*.png (light and dark)
+#   make dist          a package for other Macs: a universal build (Apple 晶片 and Intel, in macos/build/universal) zipped
+#                      with macos/dist's install.sh, uninstall.sh and 安裝說明.txt (macos/build/dist/*.zip)
 #   make sync          bring upstream in from ../DualityIME (git -C ../DualityIME pull first; SYNC="--dry-run")
 #   make clean
 #
@@ -22,7 +24,9 @@
 # never edited here (see CLAUDE.md).
 
 BUILD     := macos/build
-ARCHS     ?= $(shell uname -m)
+# this Mac's chip: hw.optional.arm64 is 1 on Apple 晶片 even in a terminal opened with Rosetta (uname -m says x86_64
+# there, and the input method would be built for Intel and run under Rosetta)
+ARCHS     ?= $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo arm64 || echo x86_64)
 BUNDLE_ID ?= org.dualityime.inputmethod.DualityIME
 # the two helper apps in it (the settings window, 框選查詢): ids without ".inputmethod." (they are no input methods)
 SETTINGS_ID ?= org.dualityime.settings
@@ -61,7 +65,7 @@ APP      := $(BUILD)/DualityIME.app
 APP_BIN  := $(APP)/Contents/MacOS/DualityIME
 APP_RES  := $(APP)/Contents/Resources
 
-.PHONY: all engine app trace install uninstall check test compare e2e places live preview sync clean
+.PHONY: all engine app trace install uninstall dist check test compare e2e places live preview sync clean
 all: app trace
 
 engine: $(BUILD)/libsz_engine.a
@@ -229,6 +233,23 @@ uninstall:
 	rm -rf "$(INSTALL_DIR)/DualityIME.app"
 	-rm -rf "/Applications/$(APPS_NAME)" "$(HOME)/Applications/$(APPS_NAME)"
 	@echo "removed. Your typing memory and settings stay in ~/Library/Application Support/DualityIME"
+
+# ---- a package for other Macs ---------------------------------------------------------------------------------
+
+# its own build folder (a universal build: make does not rebuild the arm64-only objects when ARCHS changes); not
+# notarized (an ad-hoc signature), so install.sh takes off the downloaded files' quarantine
+DIST_NAME := DualityIME-$(VERSION)-macOS
+DIST_DIR  := $(BUILD)/dist/$(DIST_NAME)
+dist:
+	$(MAKE) app BUILD=$(BUILD)/universal ARCHS="arm64 x86_64"
+	rm -rf "$(DIST_DIR)" "$(DIST_DIR).zip"
+	@mkdir -p "$(DIST_DIR)"
+	ditto $(BUILD)/universal/DualityIME.app "$(DIST_DIR)/DualityIME.app"
+	ditto $(BUILD)/universal/DualityIMELauncher.app "$(DIST_DIR)/$(APPS_NAME)"
+	cp macos/dist/install.sh macos/dist/uninstall.sh macos/dist/安裝說明.txt VERSION "$(DIST_DIR)/"
+	chmod +x "$(DIST_DIR)/install.sh" "$(DIST_DIR)/uninstall.sh"
+	cd $(BUILD)/dist && ditto -c -k --norsrc --noextattr --keepParent $(DIST_NAME) $(DIST_NAME).zip
+	@echo "built $(DIST_DIR).zip"
 
 # ---- checks ---------------------------------------------------------------------------------------------------
 
