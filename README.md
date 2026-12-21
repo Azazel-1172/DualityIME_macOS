@@ -3,7 +3,7 @@
 輸入法不用切換就能中英混打的繁體中文注音輸入法（標準大千鍵盤），[兩儀輸入法](https://github.com/kenny824319/DualityIME)的 macOS 版本
 
 整句會看前後文自動選字，選過的字詞會記住\
-適用 macOS 13.3 以後（Apple 晶片；Intel Mac 用 `make install ARCHS=x86_64` 建置，尚未實測）
+適用 macOS 13.3 以後（Apple 晶片和 Intel Mac；Intel 版只在 Apple 晶片的 Rosetta 下測過，還沒在真的 Intel Mac 上打字試過）
 
 - 直接打 `我用google搜尋`：英文自動保留，後面的注音照樣轉成中文
 - 整句打完再按 Return 送出，不用一個字一個字選
@@ -14,7 +14,13 @@
 
 ## 安裝
 
-目前需要自己建置：只需要 Xcode 的命令列工具，不需要安裝 Xcode
+### 用安裝包（不必建置）
+
+`make dist` 做出的 `DualityIME-版本-macOS.zip`（Apple 晶片和 Intel 共用）：解壓縮後打開「終端機」，輸入 `bash ` 再把資料夾裡的 `install.sh` 拖進去，按 Return，再照下面「第一次安裝後」加進輸入方式。安裝包沒有經過 Apple 公證，`install.sh` 會拿掉下載檔案的隔離標記；移除用同一個資料夾裡的 `uninstall.sh`
+
+### 自己建置
+
+只需要 Xcode 的命令列工具，不需要安裝 Xcode
 
 ```sh
 xcode-select --install          # 第一次：安裝命令列工具

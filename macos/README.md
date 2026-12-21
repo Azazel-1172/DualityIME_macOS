@@ -69,7 +69,8 @@ installer/ third_party/webview2/              ✗ 不帶進來（Windows 專用�
 | `make e2e` | 上游的實機測試案例（`cpp/tools/*.txt`）經 macOS 前端打進模擬的文字框（`E2E="-v cpp/tools/tsf_test.txt"` 只跑一個檔、列出每行） |
 | `make live` | 同一批案例經**裝好的輸入法**打進真的文字框（`NSTextView`），中間是 macOS 的 InputMethodKit：要先 `make install`、螢幕解鎖；`LIVE="-v cpp/tools/tsf_test.txt"` 只跑一個檔，`LIVE=--plain` 只檢查測試視窗本身 |
 | `make preview` | 把各個視窗畫成圖（淺色、深色）放在 `macos/build/preview/` |
-| `make ARCHS="arm64 x86_64"` | 通用二進位（Intel Mac 也能跑） |
+| `make ARCHS="arm64 x86_64"` | 通用二進位（Intel Mac 也能跑）；沒指定時照這台 Mac 的晶片建置（用 `hw.optional.arm64` 判斷，在 Rosetta 開的終端機裡也認得出 Apple 晶片） |
+| `make dist` | 給別台 Mac 的安裝包：在 `macos/build/universal` 建通用二進位（Apple 晶片和 Intel），連同 `macos/dist` 的 `install.sh`、`uninstall.sh`、`安裝說明.txt` 壓成 `macos/build/dist/DualityIME-版本-macOS.zip`（ad-hoc 簽章、沒有公證，`install.sh` 拿掉隔離標記） |
 
 - 測試用暫存資料夾，不會碰到 `~/Library/Application Support/DualityIME`；直接跑輸入法程式時可以用 `DUALITYIME_USER_DIR`、`DUALITYIME_DATA_DIR` 指到別的資料夾
 - `make live`（`macos/tests/live.mm`）：`make e2e` 只測前端，這個測裝好的輸入法本身：它的程序、`controller.mm` 怎麼讀 macOS 送來的按鍵、組字與送出的文字、旁邊的視窗。每個檔案都重新啟動輸入法，並給它暫存的記憶資料夾（`DUALITYIME_USER_DIR`），開一個測試視窗、選用兩儀輸入法，照鍵盤送按鍵的方式逐行打；打完切回原本的輸入方式，最後確認使用者的打字記憶沒被動到
